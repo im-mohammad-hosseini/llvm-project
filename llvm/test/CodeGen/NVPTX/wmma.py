@@ -18,6 +18,7 @@ def has_arch_accel_features():
 def has_family_specific_features():
     return ptx_version >= 88 if full_sm_version % 10 == 2 else has_arch_accel_features()
 
+
 class MMAType:
     def __init__(self, ptx_type):
         self.ptx_type = ptx_type
@@ -35,6 +36,7 @@ class MMAType:
             "b8": "i32",
             "b8x16.b6x16_p32": "i32",
             "b8x16.b4x16_p64": "i32",
+            "s8.s4": "i32",
             "s8": "i32",
             "u8": "i32",
             "s4": "i32",
@@ -257,6 +259,9 @@ class MMAFrag:
             "m8n16:x1:b8x16.b4x16_p64": 1,
             "m8n16:x2:b8x16.b4x16_p64": 2,
             "m8n16:x4:b8x16.b4x16_p64": 4,
+            "m8n16:x1:s8.s4": 1,
+            "m8n16:x2:s8.s4": 2,
+            "m8n16:x4:s8.s4": 4,
             # stmatrix
             "m8n8:x1:b16": 1,
             "m8n8:x2:b16": 2,
@@ -421,7 +426,9 @@ def get_ldmatrix_ops():
             ["m16n16"], ["x1", "x2"], ["b8", "b8x16.b6x16_p32", "b8x16.b4x16_p64"]
         )
         + make_ldmatrix_ops(
-            ["m8n16"], ["x1", "x2", "x4"], ["b8x16.b6x16_p32", "b8x16.b4x16_p64"]
+            ["m8n16"],
+            ["x1", "x2", "x4"],
+            ["b8x16.b6x16_p32", "b8x16.b4x16_p64", "s8.s4"],
         )
     )
 
@@ -641,7 +648,26 @@ def is_ldst_variant_supported(frag, layout):
     return True
 
 
+def is_ldmatrix_s8s4_supported():
+    if ptx_version < 94:
+        return False
+    # sm_90a
+    if sm_version == 90 and has_arch_accel_features():
+        return True
+    # sm_100f / sm_110f / sm_120f families
+    if sm_version in [100, 110, 120] and has_family_specific_features():
+        return True
+    return False
+
+
 def is_ldmatrix_variant_supported(frag, trans):
+    if frag.mma_type.ptx_type == "s8.s4":
+        return (
+            frag.geom == "m8n16"
+            and trans == ""
+            and frag.frag in ["x1", "x2", "x4"]
+            and is_ldmatrix_s8s4_supported()
+        )
     if not (
         is_type_supported(frag.mma_type.ptx_type)
         and is_ldmatrix_geom_supported(frag.geom)
@@ -974,6 +1000,7 @@ define void @test_${function}_o(i8 ${as}* %dst, ${args}) {
 
     return generated_items
 
+
 def mma_signature(op):
     if op.a.mma_type.ptx_type in ["e4m3", "e5m2", "e3m2", "e2m3", "e2m1"]:
         # FP8/F8F6F4 ops identified by inputs, accumulator & result types.
@@ -1176,6 +1203,16 @@ def is_mma_block_scale_variant_supported(op, kind, scale_vec_size, stype):
         return False
 
     if (
+        kind == "mxf4nvf4"
+        and scale_vec_size == ".scale_vec::4X"
+        and stype == "ue8m0"
+        and not (
+            ptx_version >= 91 and sm_version == 120 and has_family_specific_features()
+        )
+    ):
+        return False
+
+    if (
         op.a.geom == "m16n8k64"
         and kind == "mxf4"
         and stype == "ue8m0"
@@ -1194,7 +1231,7 @@ def is_mma_block_scale_variant_supported(op, kind, scale_vec_size, stype):
     if (
         op.a.geom == "m16n8k64"
         and kind == "mxf4nvf4"
-        and stype == "ue4m3"
+        and stype in ["ue4m3", "ue8m0"]
         and scale_vec_size == ".scale_vec::4X"
     ):
         return True
@@ -1561,6 +1598,18 @@ def is_mma_sp_block_scale_variant_supported(op, kind, scale_vec_size, stype):
         return False
 
     if (
+        kind == "mxf4nvf4"
+        and scale_vec_size == ".scale_vec::4X"
+        and stype == "ue8m0"
+        and not (
+            ptx_version >= 91
+            and (sm_version == 120 or sm_version == 121)
+            and has_arch_accel_features()
+        )
+    ):
+        return False
+
+    if (
         op.a.geom == "m16n8k128"
         and kind == "mxf4"
         and stype == "ue8m0"
@@ -1579,7 +1628,7 @@ def is_mma_sp_block_scale_variant_supported(op, kind, scale_vec_size, stype):
     if (
         op.a.geom == "m16n8k128"
         and kind == "mxf4nvf4"
-        and stype == "ue4m3"
+        and stype in ["ue4m3", "ue8m0"]
         and scale_vec_size == ".scale_vec::4X"
     ):
         return True
@@ -1719,8 +1768,7 @@ def gen_check_unsupported_ops(items):
         % (ptx_version, sm_version)
     )
     print("; INTRINSICS: {{^; INTRINSICS_LIST_BEGIN}}")
-    print(
-        """
+    print("""
 
 ; NOEXTGEOM-NOT: {{m8n32|m32n8}}
 ; NOINT-NOT: .{{s32|s8}}
@@ -1831,6 +1879,13 @@ def gen_check_unsupported_ops(items):
 ; PTX86LDMATRIX-DAG: ldmatrix.sync.aligned.m8n16.x4.b8x16.b6x16_p32
 ; PTX86LDMATRIX-DAG: ldmatrix.sync.aligned.m8n16.x4.b8x16.b4x16_p64
 
+; PTX94LDMATRIX-DAG: ldmatrix.sync.aligned.m8n16.x1.s8.s4
+; PTX94LDMATRIX-DAG: ldmatrix.sync.aligned.m8n16.x2.s8.s4
+; PTX94LDMATRIX-DAG: ldmatrix.sync.aligned.m8n16.x4.s8.s4
+; PTX94LDMATRIX-DAG: ldmatrix.sync.aligned.m8n16.x1.shared.s8.s4
+; PTX94LDMATRIX-DAG: ldmatrix.sync.aligned.m8n16.x2.shared.s8.s4
+; PTX94LDMATRIX-DAG: ldmatrix.sync.aligned.m8n16.x4.shared.s8.s4
+
 ; PTX78STMATRIX-DAG: stmatrix.sync.aligned.m8n8.x1.b16
 ; PTX78STMATRIX-DAG: stmatrix.sync.aligned.m8n8.x2.b16
 ; PTX78STMATRIX-DAG: stmatrix.sync.aligned.m8n8.x4.b16
@@ -1882,8 +1937,7 @@ def gen_check_unsupported_ops(items):
 ; PTX71MMA-DAG: mma.xor.popc.m16n8k256.row.col.b1
 ;
 
-"""
-    )
+""")
 
     print("; INTRINSICS_LIST_BEGIN")
     for intrinsic, instruction in sorted(items):

@@ -1,5 +1,5 @@
 ; RUN: llc -verify-machineinstrs -O0 -mtriple=spirv64-unknown-unknown --spirv-ext=+SPV_INTEL_function_pointers %s -o - | FileCheck %s
-; TODO: %if spirv-tools %{ llc -O0 -mtriple=spirv64-unknown-unknown %s -o - -filetype=obj | spirv-val %}
+; RUN: %if spirv-tools %{ llc -O0 -mtriple=spirv64-unknown-unknown --spirv-ext=+SPV_INTEL_function_pointers %s -o - -filetype=obj | spirv-val %}
 
 ; This test verifies that indirect calls with functions lacking return statements
 ; are don't cause an error.
@@ -7,15 +7,15 @@
 ; CHECK-DAG: OpCapability FunctionPointersINTEL
 ; CHECK: OpExtension "SPV_INTEL_function_pointers"
 
-; CHECK-DAG: %[[TyVoid:.*]] = OpTypeVoid
-; CHECK-DAG: %[[TyInt32:.*]] = OpTypeInt 32 0
+; CHECK-DAG: %[[#TyVoid:]] = OpTypeVoid
+; CHECK-DAG: %[[#TyInt32:]] = OpTypeInt 32 0
 
-; CHECK-DAG: %[[TyFun:.*]] = OpTypeFunction %[[TyVoid]] %[[TyInt32]] %[[TyInt32]]
-; CHECK-DAG: %[[TyPtrFun:.*]] = OpTypePointer CodeSectionINTEL %[[TyFun]]
+; CHECK-DAG: %[[#TyFun:]] = OpTypeFunction %[[#TyVoid]] %[[#TyInt32]] %[[#TyInt32]]
+; CHECK-DAG: %[[#TyPtrFun:]] = OpTypePointer CodeSectionINTEL %[[#TyFun]]
 
 ; CHECK: OpFunction
-; CHECK: %[[Load:.*]] = OpLoad %[[TyPtrFun]]
-; CHECK: FunctionPointerCallINTEL %[[TyVoid]] %[[Load]]
+; CHECK: %[[#Load:]] = OpLoad %[[#TyPtrFun]]
+; CHECK: FunctionPointerCallINTEL %[[#TyVoid]] %[[#Load]]
 
 %struct.ident_t = type { i32, i32, i32, i32, ptr addrspace(4) }
 

@@ -43,8 +43,8 @@
 // &s.ptrBase1,    &s.ptrBase1[0], sizeof(void*),         ATTACH
 
 // CK30-LABEL: @.__omp_offloading_{{.*}}map_with_deep_copy{{.*}}_l{{[0-9]+}}.region_id = weak constant i8 0
-// CK30: [[SIZE00:@.+]] = private unnamed_addr constant [5 x i64] [i64 {{56|28}}, i64 4, i64 {{4|8}}, i64 4, i64 {{4|8}}]
-// CK30: [[MTYPE00:@.+]] = private unnamed_addr constant [5 x i64] [i64 [[#0x23]], i64 3, i64 [[#0x4000]], i64 3, i64 [[#0x4000]]]
+// CK30: [[SIZE00:@.+]] = private unnamed_addr constant [6 x i64] [i64 {{56|28}}, i64 4, i64 {{4|8}}, i64 4, i64 {{4|8}}, i64 0]
+// CK30: [[MTYPE00:@.+]] = private unnamed_addr constant [6 x i64] [i64 [[#0x23]], i64 3, i64 [[#0x4000]], i64 3, i64 [[#0x4000]], i64 288]
 
 typedef struct {
   int *ptrBase;
@@ -60,45 +60,56 @@ typedef struct StructWithPtrTag : public Base {
 } StructWithPtr;
 
 // CK30-DAG: call i32 @__tgt_target_kernel(ptr @{{.+}}, i64 -1, i32 -1, i32 0, ptr @.{{.+}}.region_id, ptr [[ARGS:%.+]])
-// CK30-DAG: [[BPARG:%.+]] = getelementptr inbounds {{.+}}[[ARGS]], i32 0, i32 2
-// CK30-DAG: store ptr [[BPGEP:%.+]], ptr [[BPARG]]
-// CK30-DAG: [[PARG:%.+]] = getelementptr inbounds {{.+}}[[ARGS]], i32 0, i32 3
-// CK30-DAG: store ptr [[PGEP:%.+]], ptr [[PARG]]
-// CK30-DAG: [[PGEP]] = getelementptr inbounds [5 x ptr], ptr [[PTRS:%.+]], i32 0, i32 0
-// CK30-DAG: [[BPGEP]] = getelementptr inbounds [5 x ptr], ptr [[BASES:%.+]], i32 0, i32 0
+// CK30-DAG: [[BPARG:%.+]] = getelementptr inbounds {{.+}}[[ARGS]], {{i32|i64}} 8
+// CK30-DAG: store ptr [[BASES:%.+]], ptr [[BPARG]]
+// CK30-64-DAG: [[PARG:%.+]] = getelementptr inbounds {{.+}}[[ARGS]], i64 16
+// CK30-32-DAG: [[PARG:%.+]] = getelementptr inbounds {{.+}}[[ARGS]], i32 12
+// CK30-DAG: store ptr [[PTRS:%.+]], ptr [[PARG]]
 
-// CK30-DAG: [[BASE_PTR:%.+]] = getelementptr inbounds [5 x ptr], ptr [[BASES]], i32 0, i32 0
+// CK30-DAG: [[BASE_PTR:%.+]] = getelementptr inbounds i8, ptr [[BASES]], {{i32|i64}} 0
 // CK30-DAG: store ptr [[S:%.+]], ptr [[BASE_PTR]],
-// CK30-DAG: [[PTR:%.+]] = getelementptr inbounds [5 x ptr], ptr [[PTRS]], i32 0, i32 0
+// CK30-DAG: [[PTR:%.+]] = getelementptr inbounds i8, ptr [[PTRS]], {{i32|i64}} 0
 // CK30-DAG: store ptr [[S]], ptr [[PTR]],
 
-// CK30-DAG: [[BASE_PTR:%.+]] = getelementptr inbounds [5 x ptr], ptr [[BASES]], i32 0, i32 1
-// CK30-DAG: [[PTR:%.+]] = getelementptr inbounds [5 x ptr], ptr [[PTRS]], i32 0, i32 1
+// CK30-64-DAG: [[BASE_PTR:%.+]] = getelementptr inbounds i8, ptr [[BASES]], i64 8
+// CK30-32-DAG: [[BASE_PTR:%.+]] = getelementptr inbounds i8, ptr [[BASES]], i32 4
+// CK30-64-DAG: [[PTR:%.+]] = getelementptr inbounds i8, ptr [[PTRS]], i64 8
+// CK30-32-DAG: [[PTR:%.+]] = getelementptr inbounds i8, ptr [[PTRS]], i32 4
 // CK30-DAG: store ptr [[S_PTR1_REF:%.+]], ptr [[BASE_PTR]],
 // CK30-DAG: store ptr [[S_PTR1_BEGIN:%.+]], ptr [[PTR]],
 // CK30-DAG: [[S_PTR1_REF]] = load ptr, ptr [[S_PTR1:%.+]],
-// CK30-DAG: [[S_PTR1]] = getelementptr inbounds nuw [[STRUCT]], ptr [[S]], i32 0, i32 4
-// CK30-DAG: [[S_PTR1_BEGIN]] = getelementptr inbounds nuw i32, ptr [[S_PTR1_REF1:%.+]], i{{64|32}} 0
+// CK30-64-DAG: [[S_PTR1]] = getelementptr inbounds nuw i8, ptr [[S]], i64 48
+// CK30-32-DAG: [[S_PTR1]] = getelementptr inbounds nuw i8, ptr [[S]], i32 24
+// CK30-DAG: [[S_PTR1_BEGIN]] = getelementptr inbounds nuw i8, ptr [[S_PTR1_REF1:%.+]], i{{64|32}} 0
 // CK30-DAG: [[S_PTR1_REF1]] = load ptr, ptr [[S_PTR11:%.+]],
-// CK30-DAG: [[S_PTR11]] = getelementptr inbounds nuw [[STRUCT]], ptr [[S]], i32 0, i32 4
+// CK30-64-DAG: [[S_PTR11]] = getelementptr inbounds nuw i8, ptr [[S]], i64 48
+// CK30-32-DAG: [[S_PTR11]] = getelementptr inbounds nuw i8, ptr [[S]], i32 24
 
-// CK30-DAG: [[BASE_PTR:%.+]] = getelementptr inbounds [5 x ptr], ptr [[BASES]], i32 0, i32 2
-// CK30-DAG: [[PTR:%.+]] = getelementptr inbounds [5 x ptr], ptr [[PTRS]], i32 0, i32 2
+// CK30-64-DAG: [[BASE_PTR:%.+]] = getelementptr inbounds i8, ptr [[BASES]], i64 16
+// CK30-32-DAG: [[BASE_PTR:%.+]] = getelementptr inbounds i8, ptr [[BASES]], i32 8
+// CK30-64-DAG: [[PTR:%.+]] = getelementptr inbounds i8, ptr [[PTRS]], i64 16
+// CK30-32-DAG: [[PTR:%.+]] = getelementptr inbounds i8, ptr [[PTRS]], i32 8
 // CK30-DAG: store ptr [[S_PTR1]], ptr [[BASE_PTR]],
 // CK30-DAG: store ptr [[S_PTR1_BEGIN]], ptr [[PTR]],
 
-// CK30-DAG: [[BASE_PTR:%.+]] = getelementptr inbounds [5 x ptr], ptr [[BASES]], i32 0, i32 3
-// CK30-DAG: [[PTR:%.+]] = getelementptr inbounds [5 x ptr], ptr [[PTRS]], i32 0, i32 3
+// CK30-64-DAG: [[BASE_PTR:%.+]] = getelementptr inbounds i8, ptr [[BASES]], i64 24
+// CK30-32-DAG: [[BASE_PTR:%.+]] = getelementptr inbounds i8, ptr [[BASES]], i32 12
+// CK30-64-DAG: [[PTR:%.+]] = getelementptr inbounds i8, ptr [[PTRS]], i64 24
+// CK30-32-DAG: [[PTR:%.+]] = getelementptr inbounds i8, ptr [[PTRS]], i32 12
 // CK30-DAG: store ptr [[S_PTRBASE1_REF:%.+]], ptr [[BASE_PTR]],
 // CK30-DAG: store ptr [[S_PTRBASE1_BEGIN:%.+]], ptr [[PTR]],
 // CK30-DAG: [[S_PTRBASE1_REF]] = load ptr, ptr [[S_PTRBASE1:%.+]],
-// CK30-DAG: [[S_PTRBASE1]] = getelementptr inbounds nuw [[BASE]], ptr [[S_BASE:%.+]], i32 0, i32 2
-// CK30-DAG: [[S_PTRBASE1_BEGIN]] = getelementptr inbounds nuw i32, ptr [[S_PTRBASE1_REF1:%.+]], i{{64|32}} 0
+// CK30-64-DAG: [[S_PTRBASE1]] = getelementptr inbounds nuw i8, ptr [[S_BASE:%.+]], i64 16
+// CK30-32-DAG: [[S_PTRBASE1]] = getelementptr inbounds nuw i8, ptr [[S_BASE:%.+]], i32 8
+// CK30-DAG: [[S_PTRBASE1_BEGIN]] = getelementptr inbounds nuw i8, ptr [[S_PTRBASE1_REF1:%.+]], i{{64|32}} 0
 // CK30-DAG: [[S_PTRBASE1_REF1]] = load ptr, ptr [[S_PTRBASE11:%.+]],
-// CK30-DAG: [[S_PTRBASE11]] = getelementptr inbounds nuw [[BASE]], ptr [[S_BASE:%.+]], i32 0, i32 2
+// CK30-64-DAG: [[S_PTRBASE11]] = getelementptr inbounds nuw i8, ptr [[S_BASE:%.+]], i64 16
+// CK30-32-DAG: [[S_PTRBASE11]] = getelementptr inbounds nuw i8, ptr [[S_BASE:%.+]], i32 8
 
-// CK30-DAG: [[BASE_PTR:%.+]] = getelementptr inbounds [5 x ptr], ptr [[BASES]], i32 0, i32 4
-// CK30-DAG: [[PTR:%.+]] = getelementptr inbounds [5 x ptr], ptr [[PTRS]], i32 0, i32 4
+// CK30-64-DAG: [[BASE_PTR:%.+]] = getelementptr inbounds i8, ptr [[BASES]], i64 32
+// CK30-32-DAG: [[BASE_PTR:%.+]] = getelementptr inbounds i8, ptr [[BASES]], i32 16
+// CK30-64-DAG: [[PTR:%.+]] = getelementptr inbounds i8, ptr [[PTRS]], i64 32
+// CK30-32-DAG: [[PTR:%.+]] = getelementptr inbounds i8, ptr [[PTRS]], i32 16
 // CK30-DAG: store ptr [[S_PTRBASE1]], ptr [[BASE_PTR]],
 // CK30-DAG: store ptr [[S_PTRBASE1_BEGIN]], ptr [[PTR]],
 

@@ -165,6 +165,23 @@ TEST_P(UncheckedStatusOrAccessModelTest, UnwrapRvalueWithCheck) {
   )cc");
 }
 
+TEST_P(UncheckedStatusOrAccessModelTest, Forward) {
+  ExpectDiagnosticsFor(R"cc(
+#include "unchecked_statusor_access_test_defs.h"
+
+    void target(STATUSOR_INT sor) {
+      if (sor.ok()) std::forward<STATUSOR_INT>(sor).value();
+    }
+  )cc");
+  ExpectDiagnosticsFor(R"cc(
+#include "unchecked_statusor_access_test_defs.h"
+
+    void target(STATUSOR_INT sor) {
+      std::forward<STATUSOR_INT>(sor).value();  // [[unsafe]]
+    }
+  )cc");
+}
+
 TEST_P(UncheckedStatusOrAccessModelTest, ParensInDeclInitExpr) {
   ExpectDiagnosticsFor(R"cc(
 #include "unchecked_statusor_access_test_defs.h"
@@ -4514,6 +4531,74 @@ TEST_P(UncheckedStatusOrAccessModelTest, NestedStatusOrInOptional) {
             opt->value();  // [[unsafe]]
         }
       )cc");
+}
+
+TEST_P(UncheckedStatusOrAccessModelTest, CoroutineCoAwait) {
+  ExpectDiagnosticsFor(R"cc(
+#include "unchecked_statusor_access_test_defs.h"
+#include "task.h"
+
+  Task<STATUSOR_INT> call(STATUSOR_INT sor) {
+    if (sor.ok()) {
+      sor.value();
+    } else {
+      sor.value();  // [[unsafe]]
+    }
+    co_return sor;
+  }
+  Task<int> target() {
+    auto x = co_await call(Make<STATUSOR_INT>());
+    if (x.ok()) {
+      co_return x.value();
+    } else {
+      x.value();  // [[unsafe]]
+      co_return 0;
+    }
+  }
+  )cc");
+}
+
+TEST_P(UncheckedStatusOrAccessModelTest, CoroutineCoReturn) {
+  ExpectDiagnosticsFor(R"cc(
+#include "unchecked_statusor_access_test_defs.h"
+#include "task.h"
+
+  Task<STATUSOR_INT> target(STATUSOR_INT sor) {
+    if (sor.ok()) {
+      sor.value();
+    } else {
+      sor.value();  // [[unsafe]]
+    }
+    co_return sor;
+  }
+  )cc");
+}
+
+TEST_P(UncheckedStatusOrAccessModelTest, CoroutineCoReturnEnds) {
+  ExpectDiagnosticsFor(R"cc(
+#include "unchecked_statusor_access_test_defs.h"
+#include "task.h"
+
+  Task<int> target(STATUSOR_INT sor) {
+    if (!sor.ok()) {
+      co_return 0;
+    }
+    *sor;
+    co_return 1;
+  }
+  )cc");
+}
+
+TEST_P(UncheckedStatusOrAccessModelTest, ReturnIfError) {
+  ExpectDiagnosticsFor(R"cc(
+#include "unchecked_statusor_access_test_defs.h"
+
+  absl::Status target(STATUSOR_INT sor) {
+    ABSL_RETURN_IF_ERROR(sor.status());
+    *sor;
+    return {};
+  }
+  )cc");
 }
 
 } // namespace

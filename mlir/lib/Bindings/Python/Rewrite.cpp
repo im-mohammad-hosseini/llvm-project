@@ -9,6 +9,7 @@
 #include "Rewrite.h"
 
 #include "mlir-c/Bindings/Python/Interop.h"
+#include "mlir-c/ExtensibleDialect.h"
 #include "mlir-c/IR.h"
 #include "mlir-c/Rewrite.h"
 #include "mlir-c/Support.h"
@@ -27,6 +28,36 @@ namespace mlir {
 namespace python {
 namespace MLIR_BINDINGS_PYTHON_DOMAIN {
 
+// Convert the Python object to a boolean.
+// If it evaluates to False, treat it as success;
+// otherwise, treat it as failure.
+// Note that None is considered success.
+static MlirLogicalResult logicalResultFromObject(const nb::object &obj) {
+  if (obj.is_none())
+    return mlirLogicalResultSuccess();
+
+  return nb::cast<bool>(obj) ? mlirLogicalResultFailure()
+                             : mlirLogicalResultSuccess();
+}
+
+static std::string operationNameFromObject(nb::handle root) {
+  if (root.is_type())
+    return nb::cast<std::string>(root.attr("OPERATION_NAME"));
+  if (nb::isinstance<nb::str>(root))
+    return nb::cast<std::string>(root);
+
+  throw nb::type_error("the root argument must be a type or a string");
+}
+
+static std::string dialectNameFromObject(nb::handle root) {
+  if (root.is_type())
+    return nb::cast<std::string>(root.attr("DIALECT_NAMESPACE"));
+  if (nb::isinstance<nb::str>(root))
+    return nb::cast<std::string>(root);
+
+  throw nb::type_error("the root argument must be a type or a string");
+}
+
 class PyPatternRewriter : public PyRewriterBase<PyPatternRewriter> {
 public:
   static constexpr const char *pyClassName = "PatternRewriter";
@@ -35,11 +66,128 @@ public:
       : PyRewriterBase(mlirPatternRewriterAsBase(rewriter)) {}
 };
 
-class PyConversionPatternRewriter : PyPatternRewriter {
+//===----------------------------------------------------------------------===//
+// PyRewritePatternSet
+//===----------------------------------------------------------------------===//
+
+PyRewritePatternSet::PyRewritePatternSet(MlirContext ctx)
+    : patterns(mlirRewritePatternSetCreate(ctx)), owned(true) {}
+
+PyRewritePatternSet::PyRewritePatternSet(MlirRewritePatternSet patterns)
+    : patterns(patterns), owned(false) {}
+
+PyRewritePatternSet::~PyRewritePatternSet() {
+  if (owned && patterns.ptr)
+    mlirRewritePatternSetDestroy(patterns);
+}
+
+void PyRewritePatternSet::invalidate() {
+  assert(!owned && "cannot invalidate an owned pattern set");
+  patterns.ptr = nullptr;
+}
+
+MlirRewritePatternSet PyRewritePatternSet::get() const {
+  if (!patterns.ptr)
+    throw std::runtime_error("the rewrite pattern set is no longer valid");
+  return patterns;
+}
+
+bool PyRewritePatternSet::isOwned() const { return owned; }
+
+static void releaseCallback(void *userData) {
+  nb::gil_scoped_acquire acquire;
+  nb::handle(static_cast<PyObject *>(userData)).dec_ref();
+}
+
+void PyRewritePatternSet::add(nb::handle root,
+                              const nb::callable &matchAndRewrite,
+                              unsigned benefit) {
+  // OPERATION_NAME lookup can run Python and suspend the critical section.
+  // Check the borrowed set's lifetime only after resolving the name.
+  std::string opName = operationNameFromObject(root);
+  MlirRewritePatternSet set = get();
+  MlirStringRef rootName = mlirStringRefCreate(opName.data(), opName.size());
+
+  MlirRewritePatternCallbacks callbacks;
+  callbacks.construct = [](void *userData) {
+    nb::handle(static_cast<PyObject *>(userData)).inc_ref();
+  };
+  callbacks.destruct = releaseCallback;
+  callbacks.matchAndRewrite = [](MlirRewritePattern, MlirOperation op,
+                                 MlirPatternRewriter rewriter,
+                                 void *userData) -> MlirLogicalResult {
+    // A native pass can apply patterns after PassManager.run releases the GIL.
+    nb::gil_scoped_acquire acquire;
+    nb::handle f(static_cast<PyObject *>(userData));
+    try {
+      PyMlirContextRef context =
+          PyMlirContext::forContext(mlirOperationGetContext(op));
+      nb::object opView =
+          PyOperation::forOperation(context, op)->createOpView();
+      return logicalResultFromObject(f(opView, PyPatternRewriter(rewriter)));
+    } catch (nb::python_error &e) {
+      e.discard_as_unraisable(f);
+      return mlirLogicalResultFailure();
+    }
+  };
+
+  MlirRewritePattern pattern = mlirOpRewritePatternCreate(
+      rootName, benefit, mlirRewritePatternSetGetContext(set), callbacks,
+      matchAndRewrite.ptr(),
+      /* nGeneratedNames */ 0,
+      /* generatedNames */ nullptr);
+  mlirRewritePatternSetAdd(set, pattern);
+}
+
+static void setCanonicalizationPatterns(std::string_view opName,
+                                        const nb::callable &fn,
+                                        DefaultingPyMlirContext context) {
+  MlirDynamicOpDefinition opDef =
+      mlirDynamicOpDefinitionLookup(toMlirStringRef(opName), context->get());
+  if (mlirDynamicOpDefinitionIsNull(opDef))
+    throw nb::value_error(
+        ("expected a registered dynamic operation: " + std::string(opName))
+            .c_str());
+
+  // The definition owns the callback until it is replaced or destroyed.
+  fn.inc_ref();
+  mlirDynamicOpDefinitionSetGetCanonicalizationPatternsFn(
+      opDef,
+      [](MlirRewritePatternSet patterns, MlirContext ctx, void *userData) {
+        nb::gil_scoped_acquire acquire;
+        nb::handle callback(static_cast<PyObject *>(userData));
+        auto *set = new PyRewritePatternSet(patterns);
+        nb::object pySet = nb::cast(set, nb::rv_policy::take_ownership);
+        auto invalidate = [&] {
+          // Use the same lock as add() and add_conversion().
+          nb::ft_object_guard guard(pySet);
+          set->invalidate();
+        };
+        try {
+          callback(pySet, PyMlirContext::forContext(ctx).getObject());
+          invalidate();
+        } catch (nb::python_error &e) {
+          // The native hook has no failure result. Invalidate the set before
+          // handing control back to Python via sys.unraisablehook.
+          invalidate();
+          e.discard_as_unraisable(callback);
+        }
+      },
+      releaseCallback, fn.ptr());
+}
+
+//===----------------------------------------------------------------------===//
+// PyConversionPatternRewriter
+//===----------------------------------------------------------------------===//
+
+class PyConversionPatternRewriter : public PyPatternRewriter {
 public:
   PyConversionPatternRewriter(MlirConversionPatternRewriter rewriter)
       : PyPatternRewriter(
-            mlirConversionPatternRewriterAsPatternRewriter(rewriter)) {}
+            mlirConversionPatternRewriterAsPatternRewriter(rewriter)),
+        rewriter(rewriter) {}
+
+  MlirConversionPatternRewriter rewriter;
 };
 
 class PyConversionTarget {
@@ -88,17 +236,26 @@ public:
     mlirTypeConverterAddConversion(
         typeConverter,
         [](MlirType type, MlirType *converted,
-           void *userData) -> MlirLogicalResult {
+           void *userData) -> MlirTypeConverterConversionStatus {
           nb::handle f = nb::handle(static_cast<PyObject *>(userData));
           auto ctx = PyMlirContext::forContext(mlirTypeGetContext(type));
           nb::object res = f(PyType(ctx, type).maybeDownCast());
           if (res.is_none())
-            return mlirLogicalResultFailure();
+            return MlirTypeConverterConversionStatusDeclined;
 
           *converted = nb::cast<PyType>(res).get();
-          return mlirLogicalResultSuccess();
+          return MlirTypeConverterConversionStatusSuccess;
         },
         convert.ptr());
+  }
+
+  nb::typed<nb::object, std::optional<PyType>> convertType(PyType &type) {
+    MlirType converted = mlirTypeConverterConvertType(typeConverter, type);
+    if (mlirTypeIsNull(converted))
+      return nb::none();
+    return PyType(PyMlirContext::forContext(mlirTypeGetContext(converted)),
+                  converted)
+        .maybeDownCast();
   }
 
   MlirTypeConverter get() { return typeConverter; }
@@ -120,6 +277,53 @@ private:
   MlirConversionPattern pattern;
 };
 
+void PyRewritePatternSet::addConversion(nb::handle root,
+                                        const nb::callable &matchAndRewrite,
+                                        PyTypeConverter &typeConverter,
+                                        unsigned benefit) {
+  std::string opName = operationNameFromObject(root);
+  MlirRewritePatternSet set = get();
+  MlirStringRef rootName = mlirStringRefCreate(opName.data(), opName.size());
+
+  // Value-initialize so optional callbacks (e.g. matchAndRewrite1ToN) default
+  // to null rather than an indeterminate pointer.
+  MlirConversionPatternCallbacks callbacks{};
+  callbacks.construct = [](void *userData) {
+    nb::handle(static_cast<PyObject *>(userData)).inc_ref();
+  };
+  callbacks.destruct = releaseCallback;
+  callbacks.matchAndRewrite =
+      [](MlirConversionPattern pattern, MlirOperation op, intptr_t nOperands,
+         MlirValue *operands, MlirConversionPatternRewriter rewriter,
+         void *userData) -> MlirLogicalResult {
+    nb::handle f(static_cast<PyObject *>(userData));
+
+    PyMlirContextRef ctx =
+        PyMlirContext::forContext(mlirOperationGetContext(op));
+    nb::object opView = PyOperation::forOperation(ctx, op)->createOpView();
+
+    std::vector<MlirValue> operandsVec(operands, operands + nOperands);
+    nb::object adaptorCls =
+        PyGlobals::get()
+            .lookupOpAdaptorClass([&] {
+              MlirStringRef ref = mlirIdentifierStr(mlirOperationGetName(op));
+              return std::string_view(ref.data, ref.length);
+            }())
+            .value_or(nb::borrow(nb::type<PyOpAdaptor>()));
+
+    nb::object res = f(opView, adaptorCls(operandsVec, opView),
+                       PyConversionPattern(pattern).getTypeConverter(),
+                       PyConversionPatternRewriter(rewriter));
+    return logicalResultFromObject(res);
+  };
+  MlirConversionPattern pattern = mlirOpConversionPatternCreate(
+      rootName, benefit, mlirRewritePatternSetGetContext(set),
+      typeConverter.get(), callbacks, matchAndRewrite.ptr(),
+      /* nGeneratedNames */ 0,
+      /* generatedNames */ nullptr);
+  mlirRewritePatternSetAdd(set, mlirConversionPatternAsRewritePattern(pattern));
+}
+
 #if MLIR_ENABLE_PDL_IN_PATTERNMATCH
 struct PyMlirPDLResultList : MlirPDLResultList {};
 
@@ -132,6 +336,23 @@ static nb::object objectFromPDLValue(MlirPDLValue value) {
     return nb::cast(v);
   if (MlirType v = mlirPDLValueAsType(value); !mlirTypeIsNull(v))
     return nb::cast(v);
+  if (MlirBlock b = mlirPDLValueAsBlock(value); !mlirBlockIsNull(b)) {
+    MlirOperation owner = mlirBlockGetParentOperation(b);
+    if (mlirOperationIsNull(owner))
+      throw std::runtime_error("cannot wrap detached block in Python PDLValue");
+    PyMlirContextRef ctx =
+        PyMlirContext::forContext(mlirOperationGetContext(owner));
+    return nb::cast(PyBlock(PyOperation::forOperation(ctx, owner), b));
+  }
+  if (MlirRegion r = mlirPDLValueAsRegion(value); !mlirRegionIsNull(r)) {
+    MlirOperation owner = mlirRegionGetParentOperation(r);
+    if (mlirOperationIsNull(owner))
+      throw std::runtime_error(
+          "cannot wrap detached region in Python PDLValue");
+    PyMlirContextRef ctx =
+        PyMlirContext::forContext(mlirOperationGetContext(owner));
+    return nb::cast(PyRegion(PyOperation::forOperation(ctx, owner), r));
+  }
 
   throw std::runtime_error("unsupported PDL value type");
 }
@@ -143,18 +364,6 @@ static std::vector<nb::object> objectsFromPDLValues(size_t nValues,
   for (size_t i = 0; i < nValues; ++i)
     args.push_back(objectFromPDLValue(values[i]));
   return args;
-}
-
-// Convert the Python object to a boolean.
-// If it evaluates to False, treat it as success;
-// otherwise, treat it as failure.
-// Note that None is considered success.
-static MlirLogicalResult logicalResultFromObject(const nb::object &obj) {
-  if (obj.is_none())
-    return mlirLogicalResultSuccess();
-
-  return nb::cast<bool>(obj) ? mlirLogicalResultFailure()
-                             : mlirLogicalResultSuccess();
 }
 
 /// Owning Wrapper around a PDLPatternModule.
@@ -237,96 +446,55 @@ private:
   MlirFrozenRewritePatternSet set;
 };
 
-class PyRewritePatternSet {
-public:
-  PyRewritePatternSet(MlirContext ctx)
-      : set(mlirRewritePatternSetCreate(ctx)), ctx(ctx) {}
-  ~PyRewritePatternSet() {
-    if (set.ptr)
-      mlirRewritePatternSetDestroy(set);
-  }
+void PyRewritePatternSet::bind(nb::module_ &m) {
+  nb::class_<PyRewritePatternSet>(m, "RewritePatternSet")
+      .def(
+          "__init__",
+          [](PyRewritePatternSet &self, DefaultingPyMlirContext context) {
+            new (&self) PyRewritePatternSet(context.get()->get());
+          },
+          "context"_a = nb::none())
+      .def("add", &PyRewritePatternSet::add, nb::arg("root"), nb::arg("fn"),
+           nb::arg("benefit") = 1, nb::lock_self(),
+           R"(Add a new rewrite pattern on the specified root operation, using
+              the provided callable for matching and rewriting, and assign it
+              the given benefit.
 
-  void add(MlirStringRef rootName, unsigned benefit,
-           const nb::callable &matchAndRewrite) {
-    MlirRewritePatternCallbacks callbacks;
-    callbacks.construct = [](void *userData) {
-      nb::handle(static_cast<PyObject *>(userData)).inc_ref();
-    };
-    callbacks.destruct = [](void *userData) {
-      nb::handle(static_cast<PyObject *>(userData)).dec_ref();
-    };
-    callbacks.matchAndRewrite = [](MlirRewritePattern, MlirOperation op,
-                                   MlirPatternRewriter rewriter,
-                                   void *userData) -> MlirLogicalResult {
-      nb::handle f(static_cast<PyObject *>(userData));
+              Args:
+                root: The root operation to which this pattern applies. This may
+                      be either an OpView subclass or an operation name.
+                fn: The callable to use for matching and rewriting, which takes
+                    an operation and a pattern rewriter. The match is considered
+                    successful iff the callable returns a falsy value.
+                benefit: The benefit of the pattern, defaulting to 1.)")
+      .def("add_conversion", &PyRewritePatternSet::addConversion,
+           nb::arg("root"), nb::arg("fn"), nb::arg("type_converter"),
+           nb::arg("benefit") = 1, nb::lock_self(),
+           R"(
+            Add a new conversion pattern on the specified root operation,
+            using the provided callable for matching and rewriting,
+            and assign it the given benefit.
 
-      PyMlirContextRef ctx =
-          PyMlirContext::forContext(mlirOperationGetContext(op));
-      nb::object opView = PyOperation::forOperation(ctx, op)->createOpView();
-
-      nb::object res = f(opView, PyPatternRewriter(rewriter));
-      return logicalResultFromObject(res);
-    };
-    MlirRewritePattern pattern = mlirOpRewritePatternCreate(
-        rootName, benefit, ctx, callbacks, matchAndRewrite.ptr(),
-        /* nGeneratedNames */ 0,
-        /* generatedNames */ nullptr);
-    mlirRewritePatternSetAdd(set, pattern);
-  }
-
-  void addConversion(MlirStringRef rootName, unsigned benefit,
-                     const nb::callable &matchAndRewrite,
-                     PyTypeConverter &typeConverter) {
-    MlirConversionPatternCallbacks callbacks;
-    callbacks.construct = [](void *userData) {
-      nb::handle(static_cast<PyObject *>(userData)).inc_ref();
-    };
-    callbacks.destruct = [](void *userData) {
-      nb::handle(static_cast<PyObject *>(userData)).dec_ref();
-    };
-    callbacks.matchAndRewrite =
-        [](MlirConversionPattern pattern, MlirOperation op, intptr_t nOperands,
-           MlirValue *operands, MlirConversionPatternRewriter rewriter,
-           void *userData) -> MlirLogicalResult {
-      nb::handle f(static_cast<PyObject *>(userData));
-
-      PyMlirContextRef ctx =
-          PyMlirContext::forContext(mlirOperationGetContext(op));
-      nb::object opView = PyOperation::forOperation(ctx, op)->createOpView();
-
-      std::vector<MlirValue> operandsVec(operands, operands + nOperands);
-      nb::object adaptorCls =
-          PyGlobals::get()
-              .lookupOpAdaptorClass([&] {
-                MlirStringRef ref = mlirIdentifierStr(mlirOperationGetName(op));
-                return std::string_view(ref.data, ref.length);
-              }())
-              .value_or(nb::borrow(nb::type<PyOpAdaptor>()));
-
-      nb::object res = f(opView, adaptorCls(operandsVec, opView),
-                         PyConversionPattern(pattern).getTypeConverter(),
-                         PyConversionPatternRewriter(rewriter));
-      return logicalResultFromObject(res);
-    };
-    MlirConversionPattern pattern = mlirOpConversionPatternCreate(
-        rootName, benefit, ctx, typeConverter.get(), callbacks,
-        matchAndRewrite.ptr(),
-        /* nGeneratedNames */ 0,
-        /* generatedNames */ nullptr);
-    mlirRewritePatternSetAdd(set,
-                             mlirConversionPatternAsRewritePattern(pattern));
-  }
-
-  PyFrozenRewritePatternSet freeze() {
-    MlirRewritePatternSet s = set;
-    set.ptr = nullptr;
-    return mlirFreezeRewritePattern(s);
-  }
-
-private:
-  MlirRewritePatternSet set;
-  MlirContext ctx;
-};
+            Args:
+              root: The root operation to which this pattern applies.
+                    This may be either an OpView subclass or an operation name.
+              fn: The callable to use for matching and rewriting, which takes an
+                  operation, its adaptor, the type converter and a pattern
+                  rewriter. The match is considered successful iff the callable
+                  returns a falsy value.
+              type_converter: The type converter to convert types in the IR.
+              benefit: The benefit of the pattern, defaulting to 1.)")
+      .def(
+          "freeze",
+          [](PyRewritePatternSet &self) {
+            if (!self.isOwned())
+              throw std::runtime_error(
+                  "cannot freeze a non-owning pattern set");
+            MlirRewritePatternSet s = self.get();
+            return PyFrozenRewritePatternSet(mlirFreezeRewritePattern(s));
+          },
+          nb::lock_self(), "Freeze the pattern set into a frozen one.");
+}
 
 enum class PyGreedyRewriteStrictness : std::underlying_type_t<
     MlirGreedyRewriteStrictness> {
@@ -493,82 +661,18 @@ void populateRewriteSubmodule(nb::module_ &m) {
   //----------------------------------------------------------------------------
   // Mapping of the RewritePatternSet
   //----------------------------------------------------------------------------
-  nb::class_<PyRewritePatternSet>(m, "RewritePatternSet")
-      .def(
-          "__init__",
-          [](PyRewritePatternSet &self, DefaultingPyMlirContext context) {
-            new (&self) PyRewritePatternSet(context.get()->get());
-          },
-          "context"_a = nb::none())
-      .def(
-          "add",
-          [](PyRewritePatternSet &self, nb::handle root, const nb::callable &fn,
-             unsigned benefit) {
-            std::string opName;
-            if (root.is_type()) {
-              opName = nb::cast<std::string>(root.attr("OPERATION_NAME"));
-            } else if (nb::isinstance<nb::str>(root)) {
-              opName = nb::cast<std::string>(root);
-            } else {
-              throw nb::type_error(
-                  "the root argument must be a type or a string");
-            }
-            self.add(mlirStringRefCreate(opName.data(), opName.size()), benefit,
-                     fn);
-          },
-          "root"_a, "fn"_a, "benefit"_a = 1,
-          // clang-format off
-          nb::sig("def add(self, root: type | str, fn: typing.Callable[[" MAKE_MLIR_PYTHON_QUALNAME("ir.Operation") ", PatternRewriter], typing.Any], benefit: int = 1) -> None"),
-          // clang-format on
-          R"(
-            Add a new rewrite pattern on the specified root operation, using the provided callable
-            for matching and rewriting, and assign it the given benefit.
-
-            Args:
-              root: The root operation to which this pattern applies.
-                    This may be either an OpView subclass (e.g., ``arith.AddIOp``) or
-                    an operation name string (e.g., ``"arith.addi"``).
-              fn: The callable to use for matching and rewriting,
-                  which takes an operation and a pattern rewriter as arguments.
-                  The match is considered successful iff the callable returns
-                  a value where ``bool(value)`` is ``False`` (e.g. ``None``).
-                  If possible, the operation is cast to its corresponding OpView subclass
-                  before being passed to the callable.
-              benefit: The benefit of the pattern, defaulting to 1.)")
-      .def(
-          "add_conversion",
-          [](PyRewritePatternSet &self, nb::handle root, const nb::callable &fn,
-             PyTypeConverter &typeConverter, unsigned benefit) {
-            std::string opName =
-                nb::cast<std::string>(root.attr("OPERATION_NAME"));
-            self.addConversion(
-                mlirStringRefCreate(opName.data(), opName.size()), benefit, fn,
-                typeConverter);
-          },
-          "root"_a, "fn"_a, "type_converter"_a, "benefit"_a = 1,
-          R"(
-            Add a new conversion pattern on the specified root operation,
-            using the provided callable for matching and rewriting,
-            and assign it the given benefit.
-
-            Args:
-              root: The root operation to which this pattern applies.
-                    This may be either an OpView subclass (e.g., ``arith.AddIOp``) or
-                    an operation name string (e.g., ``"arith.addi"``).
-              fn: The callable to use for matching and rewriting,
-                  which takes an operation, its adaptor,
-                  the type converter and a pattern rewriter as arguments.
-                  The match is considered successful iff the callable returns
-                  a value where ``bool(value)`` is ``False`` (e.g. ``None``).
-                  If possible, the operation is cast to its corresponding OpView subclass
-                  before being passed to the callable.
-              type_converter: The type converter to convert types in the IR.
-              benefit: The benefit of the pattern, defaulting to 1.)")
-      .def("freeze", &PyRewritePatternSet::freeze,
-           "Freeze the pattern set into a frozen one.");
+  PyRewritePatternSet::bind(m);
+  m.def("_set_canonicalization_patterns", &setCanonicalizationPatterns,
+        "op_name"_a, "fn"_a, "context"_a = nb::none());
 
   nb::class_<PyConversionPatternRewriter, PyPatternRewriter>(
-      m, "ConversionPatternRewriter");
+      m, "ConversionPatternRewriter")
+      .def("convert_region_types",
+           [](PyConversionPatternRewriter &self, PyRegion &region,
+              PyTypeConverter &typeConverter) {
+             mlirConversionPatternRewriterConvertRegionTypes(
+                 self.rewriter, region.get(), typeConverter.get());
+           });
 
   nb::class_<PyConversionTarget>(m, "ConversionTarget")
       .def(
@@ -581,9 +685,7 @@ void populateRewriteSubmodule(nb::module_ &m) {
           "add_legal_op",
           [](PyConversionTarget &self, const nb::args &ops) {
             for (auto op : ops) {
-              std::string opName =
-                  nb::cast<std::string>(op.attr("OPERATION_NAME"));
-              self.addLegalOp(opName);
+              self.addLegalOp(operationNameFromObject(op));
             }
           },
           "ops"_a, "Mark the given operations as legal.")
@@ -591,9 +693,7 @@ void populateRewriteSubmodule(nb::module_ &m) {
           "add_illegal_op",
           [](PyConversionTarget &self, const nb::args &ops) {
             for (auto op : ops) {
-              std::string opName =
-                  nb::cast<std::string>(op.attr("OPERATION_NAME"));
-              self.addIllegalOp(opName);
+              self.addIllegalOp(operationNameFromObject(op));
             }
           },
           "ops"_a, "Mark the given operations as illegal.")
@@ -601,9 +701,7 @@ void populateRewriteSubmodule(nb::module_ &m) {
           "add_legal_dialect",
           [](PyConversionTarget &self, const nb::args &dialects) {
             for (auto dialect : dialects) {
-              std::string dialectName =
-                  nb::cast<std::string>(dialect.attr("DIALECT_NAMESPACE"));
-              self.addLegalDialect(dialectName);
+              self.addLegalDialect(dialectNameFromObject(dialect));
             }
           },
           "dialects"_a, "Mark the given dialects as legal.")
@@ -611,9 +709,7 @@ void populateRewriteSubmodule(nb::module_ &m) {
           "add_illegal_dialect",
           [](PyConversionTarget &self, const nb::args &dialects) {
             for (auto dialect : dialects) {
-              std::string dialectName =
-                  nb::cast<std::string>(dialect.attr("DIALECT_NAMESPACE"));
-              self.addIllegalDialect(dialectName);
+              self.addIllegalDialect(dialectNameFromObject(dialect));
             }
           },
           "dialects"_a, "Mark the given dialect as illegal.");
@@ -621,7 +717,9 @@ void populateRewriteSubmodule(nb::module_ &m) {
   nb::class_<PyTypeConverter>(m, "TypeConverter")
       .def(nb::init<>(), "Create a new TypeConverter.")
       .def("add_conversion", &PyTypeConverter::addConversion, "convert"_a,
-           nb::keep_alive<0, 1>(), "Register a type conversion function.");
+           nb::keep_alive<0, 1>(), "Register a type conversion function.")
+      .def("convert_type", &PyTypeConverter::convertType, "type"_a,
+           "Convert the given type. Returns None if conversion fails.");
 
   //----------------------------------------------------------------------------
   // Mapping of the PDLResultList and PDLModule
@@ -640,9 +738,24 @@ void populateRewriteSubmodule(nb::module_ &m) {
            [](PyMlirPDLResultList results, const PyType &type) {
              mlirPDLResultListPushBackType(results, type);
            })
-      .def("append", [](PyMlirPDLResultList results, const PyAttribute &attr) {
-        mlirPDLResultListPushBackAttribute(results, attr);
-      });
+      .def("append",
+           [](PyMlirPDLResultList results, const PyAttribute &attr) {
+             mlirPDLResultListPushBackAttribute(results, attr);
+           })
+      .def(
+          "append",
+          [](PyMlirPDLResultList results, PyBlock &block) {
+            block.checkValid();
+            mlirPDLResultListPushBackBlock(results, block.get());
+          },
+          "Append a Block to the PDL result list.")
+      .def(
+          "append",
+          [](PyMlirPDLResultList results, PyRegion &region) {
+            region.checkValid();
+            mlirPDLResultListPushBackRegion(results, region.get());
+          },
+          "Append a Region to the PDL result list.");
   nb::class_<PyPDLPatternModule>(m, "PDLModule")
       .def(
           "__init__",
@@ -769,10 +882,11 @@ void populateRewriteSubmodule(nb::module_ &m) {
              std::optional<PyConversionConfig> config) {
             if (!config)
               config.emplace(PyConversionConfig());
+            PyMlirContext::ErrorCapture errors(op.getOperation().getContext());
             MlirLogicalResult status = mlirApplyPartialConversion(
                 op.getOperation(), target.get(), set.get(), config->get());
             if (mlirLogicalResultIsFailure(status))
-              throw std::runtime_error("partial conversion failed");
+              throw MLIRError("partial conversion failed", errors.take());
           },
           "op"_a, "target"_a, "set"_a, "config"_a = nb::none(),
           "Applies a partial conversion on the given operation.")
@@ -783,10 +897,11 @@ void populateRewriteSubmodule(nb::module_ &m) {
              std::optional<PyConversionConfig> config) {
             if (!config)
               config.emplace(PyConversionConfig());
+            PyMlirContext::ErrorCapture errors(op.getOperation().getContext());
             MlirLogicalResult status = mlirApplyFullConversion(
                 op.getOperation(), target.get(), set.get(), config->get());
             if (mlirLogicalResultIsFailure(status))
-              throw std::runtime_error("full conversion failed");
+              throw MLIRError("full conversion failed", errors.take());
           },
           "op"_a, "target"_a, "set"_a, "config"_a = nb::none(),
           "Applies a full conversion on the given operation.");

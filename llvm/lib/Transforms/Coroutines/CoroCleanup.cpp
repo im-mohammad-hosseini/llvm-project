@@ -15,6 +15,7 @@
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PassManager.h"
+#include "llvm/IR/ProfDataUtils.h"
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
 #include "llvm/Transforms/Utils/Local.h"
 
@@ -26,9 +27,10 @@ namespace {
 // Created on demand if CoroCleanup pass has work to do.
 struct Lowerer : coro::LowererBase {
   IRBuilder<> Builder;
-  Constant *NoopCoro = nullptr;
+  SmallVector<std::pair<unsigned, Constant *>, 1> NoopCoros;
+  bool ChangedGlobalInitializer = false;
 
-  Lowerer(Module &M) : LowererBase(M), Builder(Context) {}
+  Lowerer(Module &M) : LowererBase(M), Builder(M) {}
   bool lower(Function &F);
 
 private:
@@ -42,7 +44,7 @@ class NoopCoroElider : public PtrUseVisitor<NoopCoroElider> {
   IRBuilder<> Builder;
 
 public:
-  NoopCoroElider(const DataLayout &DL, LLVMContext &C) : Base(DL), Builder(C) {}
+  NoopCoroElider(Module &M) : Base(M.getDataLayout()), Builder(M) {}
 
   void run(IntrinsicInst *II);
 
@@ -61,8 +63,10 @@ static void lowerSubFn(IRBuilder<> &Builder, CoroSubFnInst *SubFn) {
   Value *FramePtr = SubFn->getFrame();
   int Index = SubFn->getIndex();
 
-  auto *FrameTy = StructType::get(SubFn->getContext(),
-                                  {Builder.getPtrTy(), Builder.getPtrTy()});
+  unsigned ProgAS =
+      SubFn->getModule()->getDataLayout().getProgramAddressSpace();
+  auto *FnPtrTy = Builder.getPtrTy(ProgAS);
+  auto *FrameTy = StructType::get(SubFn->getContext(), {FnPtrTy, FnPtrTy});
 
   Builder.SetInsertPoint(SubFn);
   auto *Gep = Builder.CreateConstInBoundsGEP2_32(FrameTy, FramePtr, 0, Index);
@@ -94,7 +98,7 @@ bool Lowerer::lower(Function &F) {
   bool IsPrivateAndUnprocessed = F.isPresplitCoroutine() && F.hasLocalLinkage();
   bool Changed = false;
 
-  NoopCoroElider NCE(F.getDataLayout(), F.getContext());
+  NoopCoroElider NCE(*F.getParent());
   SmallPtrSet<Instruction *, 8> DeadInsts{};
   for (Instruction &I : instructions(F)) {
     if (auto *II = dyn_cast<IntrinsicInst>(&I)) {
@@ -107,6 +111,8 @@ bool Lowerer::lower(Function &F) {
         break;
       case Intrinsic::coro_free:
         II->replaceAllUsesWith(II->getArgOperand(1));
+        break;
+      case Intrinsic::coro_dead:
         break;
       case Intrinsic::coro_alloc:
         II->replaceAllUsesWith(ConstantInt::getTrue(Context));
@@ -138,10 +144,12 @@ bool Lowerer::lower(Function &F) {
         break;
       case Intrinsic::coro_async_size_replace:
         auto *Target = cast<ConstantStruct>(
-            cast<GlobalVariable>(II->getArgOperand(0)->stripPointerCasts())
+            cast<GlobalVariable>(
+                II->getArgOperand(0)->stripPointerCastsAndAliases())
                 ->getInitializer());
         auto *Source = cast<ConstantStruct>(
-            cast<GlobalVariable>(II->getArgOperand(1)->stripPointerCasts())
+            cast<GlobalVariable>(
+                II->getArgOperand(1)->stripPointerCastsAndAliases())
                 ->getInitializer());
         auto *TargetSize = Target->getOperand(1);
         auto *SourceSize = Source->getOperand(1);
@@ -152,6 +160,7 @@ bool Lowerer::lower(Function &F) {
         auto *NewFuncPtrStruct = ConstantStruct::get(
             Target->getType(), TargetRelativeFunOffset, SourceSize);
         Target->replaceAllUsesWith(NewFuncPtrStruct);
+        ChangedGlobalInitializer = true;
         break;
       }
       DeadInsts.insert(II);
@@ -165,23 +174,35 @@ bool Lowerer::lower(Function &F) {
 }
 
 void Lowerer::lowerCoroNoop(IntrinsicInst *II) {
+  auto *FramePtrTy = cast<PointerType>(II->getType());
+  unsigned FrameAS = FramePtrTy->getAddressSpace();
+  Constant *NoopCoro = nullptr;
+  for (auto &[AS, C] : NoopCoros) {
+    if (AS == FrameAS) {
+      NoopCoro = C;
+      break;
+    }
+  }
   if (!NoopCoro) {
     LLVMContext &C = Builder.getContext();
     Module &M = *II->getModule();
+    unsigned ProgAS = M.getDataLayout().getProgramAddressSpace();
 
     // Create a noop.frame struct type.
-    auto *FnTy = FunctionType::get(Type::getVoidTy(C), Builder.getPtrTy(0),
+    auto *FnTy = FunctionType::get(Type::getVoidTy(C), FramePtrTy,
                                    /*isVarArg=*/false);
-    auto *FnPtrTy = Builder.getPtrTy(0);
+    auto *FnPtrTy = Builder.getPtrTy(ProgAS);
     StructType *FrameTy =
         StructType::create({FnPtrTy, FnPtrTy}, "NoopCoro.Frame");
 
     // Create a Noop function that does nothing.
     Function *NoopFn = Function::createWithDefaultAttr(
-        FnTy, GlobalValue::LinkageTypes::InternalLinkage,
-        M.getDataLayout().getProgramAddressSpace(), "__NoopCoro_ResumeDestroy",
-        &M);
-    NoopFn->setCallingConv(CallingConv::Fast);
+        FnTy, GlobalValue::LinkageTypes::InternalLinkage, ProgAS,
+        "__NoopCoro_ResumeDestroy", &M);
+
+    // Mark this synthetic function's entry count as explicitly unknown.
+    setExplicitlyUnknownFunctionEntryCount(*NoopFn, DEBUG_TYPE);
+
     buildDebugInfoForNoopResumeDestroyFunc(NoopFn);
     auto *Entry = BasicBlock::Create(C, "entry", NoopFn);
     ReturnInst::Create(C, Entry);
@@ -191,13 +212,13 @@ void Lowerer::lowerCoroNoop(IntrinsicInst *II) {
     Constant *NoopCoroConst = ConstantStruct::get(FrameTy, Values);
     NoopCoro = new GlobalVariable(
         M, NoopCoroConst->getType(), /*isConstant=*/true,
-        GlobalVariable::PrivateLinkage, NoopCoroConst, "NoopCoro.Frame.Const");
+        GlobalVariable::PrivateLinkage, NoopCoroConst, "NoopCoro.Frame.Const",
+        /*InsertBefore=*/nullptr, GlobalValue::NotThreadLocal, FrameAS);
     cast<GlobalVariable>(NoopCoro)->setNoSanitizeMetadata();
+    NoopCoros.push_back({FrameAS, NoopCoro});
   }
 
-  Builder.SetInsertPoint(II);
-  auto *NoopCoroVoidPtr = Builder.CreateBitCast(NoopCoro, Int8Ptr);
-  II->replaceAllUsesWith(NoopCoroVoidPtr);
+  II->replaceAllUsesWith(NoopCoro);
 }
 
 void NoopCoroElider::run(IntrinsicInst *II) {
@@ -225,6 +246,7 @@ void NoopCoroElider::visitCallBase(CallBase &CB) {
 void NoopCoroElider::visitIntrinsicInst(IntrinsicInst &II) {
   if (auto *SubFn = dyn_cast<CoroSubFnInst>(&II)) {
     auto *User = SubFn->getUniqueUndroppableUser();
+    assert(User && "Broken module");
     if (!tryEraseCallInvoke(cast<Instruction>(User)))
       return;
     SubFn->eraseFromParent();
@@ -242,6 +264,7 @@ bool NoopCoroElider::tryEraseCallInvoke(Instruction *I) {
     Builder.SetInsertPoint(II);
     Builder.CreateBr(II->getNormalDest());
     eraseFromWorklist(II);
+    II->getUnwindDest()->removePredecessor(II->getParent());
     II->eraseFromParent();
     return true;
   }
@@ -256,12 +279,12 @@ void NoopCoroElider::eraseFromWorklist(Instruction *I) {
 
 static bool declaresCoroCleanupIntrinsics(const Module &M) {
   return coro::declaresIntrinsics(
-      M,
-      {Intrinsic::coro_alloc, Intrinsic::coro_begin, Intrinsic::coro_subfn_addr,
-       Intrinsic::coro_free, Intrinsic::coro_id, Intrinsic::coro_id_retcon,
-       Intrinsic::coro_id_async, Intrinsic::coro_id_retcon_once,
-       Intrinsic::coro_noop, Intrinsic::coro_async_size_replace,
-       Intrinsic::coro_async_resume, Intrinsic::coro_begin_custom_abi});
+      M, {Intrinsic::coro_alloc, Intrinsic::coro_begin,
+          Intrinsic::coro_subfn_addr, Intrinsic::coro_free,
+          Intrinsic::coro_dead, Intrinsic::coro_id, Intrinsic::coro_id_retcon,
+          Intrinsic::coro_id_async, Intrinsic::coro_id_retcon_once,
+          Intrinsic::coro_noop, Intrinsic::coro_async_size_replace,
+          Intrinsic::coro_async_resume, Intrinsic::coro_begin_custom_abi});
 }
 
 PreservedAnalyses CoroCleanupPass::run(Module &M,
@@ -275,16 +298,28 @@ PreservedAnalyses CoroCleanupPass::run(Module &M,
   FunctionPassManager FPM;
   FPM.addPass(SimplifyCFGPass());
 
-  PreservedAnalyses FuncPA;
-  FuncPA.preserveSet<CFGAnalyses>();
-
+  bool Changed = false;
   Lowerer L(M);
   for (auto &F : M) {
     if (L.lower(F)) {
-      FAM.invalidate(F, FuncPA);
+      Changed = true;
+      // Eliding a noop coroutine's resume or destroy invoke changes the CFG.
+      FAM.invalidate(F, PreservedAnalyses::none());
       FPM.run(F, FAM);
     }
   }
 
-  return PreservedAnalyses::none();
+  if (!Changed)
+    return PreservedAnalyses::all();
+
+  PreservedAnalyses PA;
+  PA.preserve<FunctionAnalysisManagerModuleProxy>();
+
+  // Analyses of the lowered functions were already invalidated, and changing a
+  // global initializer does not change the CFG of any function.
+  if (L.ChangedGlobalInitializer)
+    PA.preserveSet<CFGAnalyses>();
+  else
+    PA.preserveSet<AllAnalysesOn<Function>>();
+  return PA;
 }

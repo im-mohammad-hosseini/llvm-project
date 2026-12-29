@@ -105,16 +105,18 @@ isl_ctx *isl_tab_get_ctx(struct isl_tab *tab)
 int isl_tab_extend_cons(struct isl_tab *tab, unsigned n_new)
 {
 	unsigned off;
+	isl_ctx *ctx;
 
 	if (!tab)
 		return -1;
 
 	off = 2 + tab->M;
 
+	ctx = isl_tab_get_ctx(tab);
 	if (tab->max_con < tab->n_con + n_new) {
 		struct isl_tab_var *con;
 
-		con = isl_realloc_array(tab->mat->ctx, tab->con,
+		con = isl_realloc_array(ctx, tab->con,
 				    struct isl_tab_var, tab->max_con + n_new);
 		if (!con)
 			return -1;
@@ -128,14 +130,14 @@ int isl_tab_extend_cons(struct isl_tab *tab, unsigned n_new)
 					tab->n_row + n_new, off + tab->n_col);
 		if (!tab->mat)
 			return -1;
-		row_var = isl_realloc_array(tab->mat->ctx, tab->row_var,
+		row_var = isl_realloc_array(ctx, tab->row_var,
 					    int, tab->mat->n_row);
 		if (!row_var)
 			return -1;
 		tab->row_var = row_var;
 		if (tab->row_sign) {
 			enum isl_tab_row_sign *s;
-			s = isl_realloc_array(tab->mat->ctx, tab->row_sign,
+			s = isl_realloc_array(ctx, tab->row_sign,
 					enum isl_tab_row_sign, tab->mat->n_row);
 			if (!s)
 				return -1;
@@ -2701,6 +2703,8 @@ static isl_stat cut_to_hyperplane(struct isl_tab *tab, struct isl_tab_var *var)
 	isl_int *row;
 	int sgn;
 	unsigned off = 2 + tab->M;
+	unsigned is_row;
+	int index;
 
 	if (var->is_zero)
 		return isl_stat_ok;
@@ -2709,6 +2713,8 @@ static isl_stat cut_to_hyperplane(struct isl_tab *tab, struct isl_tab_var *var)
 			"expecting non-redundant non-negative variable",
 			return isl_stat_error);
 
+	is_row = var->is_row;
+	index = var->index;
 	if (isl_tab_extend_cons(tab, 1) < 0)
 		return isl_stat_error;
 
@@ -2723,14 +2729,14 @@ static isl_stat cut_to_hyperplane(struct isl_tab *tab, struct isl_tab_var *var)
 	tab->row_var[tab->n_row] = ~r;
 	row = tab->mat->row[tab->n_row];
 
-	if (var->is_row) {
-		isl_int_set(row[0], tab->mat->row[var->index][0]);
+	if (is_row) {
+		isl_int_set(row[0], tab->mat->row[index][0]);
 		isl_seq_neg(row + 1,
-			    tab->mat->row[var->index] + 1, 1 + tab->n_col);
+			    tab->mat->row[index] + 1, 1 + tab->n_col);
 	} else {
 		isl_int_set_si(row[0], 1);
 		isl_seq_clr(row + 1, 1 + tab->n_col);
-		isl_int_set_si(row[off + var->index], -1);
+		isl_int_set_si(row[off + index], -1);
 	}
 
 	tab->n_row++;
@@ -3186,9 +3192,11 @@ static isl_stat drop_eq(unsigned n, void *user)
 
 /* If "bmap" has more than a single reference, then call
  * isl_basic_map_gauss on it, updating "tab" accordingly.
+ * If "progress" is not NULL, then it gets set if the elimination
+ * results in any changes.
  */
 static __isl_give isl_basic_map *gauss_if_shared(__isl_take isl_basic_map *bmap,
-	struct isl_tab *tab)
+	struct isl_tab *tab, int *progress)
 {
 	isl_bool single;
 
@@ -3197,12 +3205,14 @@ static __isl_give isl_basic_map *gauss_if_shared(__isl_take isl_basic_map *bmap,
 		return isl_basic_map_free(bmap);
 	if (single)
 		return bmap;
-	return isl_basic_map_gauss5(bmap, NULL, &swap_eq, &drop_eq, tab);
+	return isl_basic_map_gauss5(bmap, progress, &swap_eq, &drop_eq, tab);
 }
 
 /* Make the equalities that are implicit in "bmap" but that have been
  * detected in the corresponding "tab" explicit in "bmap" and update
  * "tab" to reflect the new order of the constraints.
+ * If "gauss_progress" is not NULL, then it gets set if isl_basic_map_gauss
+ * gets called and if this results in any changes.
  *
  * In particular, if inequality i is an implicit equality then
  * isl_basic_map_inequality_to_equality will move the inequality
@@ -3240,7 +3250,7 @@ static __isl_give isl_basic_map *gauss_if_shared(__isl_take isl_basic_map *bmap,
  * This is also the case if the operation may need to be undone.
  */
 __isl_give isl_basic_map *isl_tab_make_equalities_explicit(struct isl_tab *tab,
-	__isl_take isl_basic_map *bmap)
+	__isl_take isl_basic_map *bmap, int *gauss_progress)
 {
 	int i;
 	unsigned n_eq;
@@ -3266,7 +3276,7 @@ __isl_give isl_basic_map *isl_tab_make_equalities_explicit(struct isl_tab *tab,
 	}
 
 	if (!tab->need_undo && n_eq != tab->n_eq)
-		bmap = gauss_if_shared(bmap, tab);
+		bmap = gauss_if_shared(bmap, tab, gauss_progress);
 
 	return bmap;
 }

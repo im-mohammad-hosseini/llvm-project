@@ -1,21 +1,14 @@
 add_flang_library(FIROpenACCAnalysis
   FIROpenACCSupportAnalysis.cpp
 
-  DEPENDS
-  FIRAnalysis
-  FIRDialect
-  FIROpenACCSupport
-  HLFIRDialect
-
   LINK_LIBS
+  CUFAttrs
+  CUFDialect
   FIRAnalysis
+  FIRCodeGen
   FIRDialect
   FIROpenACCSupport
   HLFIRDialect
-
-  MLIR_DEPS
-  MLIROpenACCDialect
-  MLIROpenACCUtils
 
   MLIR_LIBS
   MLIROpenACCDialect

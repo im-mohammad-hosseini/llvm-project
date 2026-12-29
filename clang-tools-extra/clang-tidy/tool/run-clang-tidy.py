@@ -42,6 +42,7 @@ import json
 import multiprocessing
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -50,7 +51,6 @@ import time
 import traceback
 from types import ModuleType
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, TypeVar
-
 
 yaml: Optional[ModuleType] = None
 try:
@@ -129,7 +129,7 @@ def get_tidy_invocation(
         start.append("-export-fixes")
         # Get a temporary file. We immediately close the handle so clang-tidy can
         # overwrite it.
-        (handle, name) = tempfile.mkstemp(suffix=".yaml", dir=tmpdir)
+        handle, name = tempfile.mkstemp(suffix=".yaml", dir=tmpdir)
         os.close(handle)
         start.append(name)
     for arg in extra_arg:
@@ -732,7 +732,7 @@ async def main() -> None:
             progress = f"[{i + 1: >{len(f'{len(files)}')}}/{len(files)}]"
             runtime = f"[{result.elapsed:.1f}s]"
             if not args.hide_progress:
-                print(f"{progress}{runtime} {' '.join(result.invocation)}")
+                print(f"{progress}{runtime} {shlex.join(result.invocation)}")
             if result.stdout:
                 print(result.stdout, end=("" if result.stderr else "\n"))
             if result.stderr:

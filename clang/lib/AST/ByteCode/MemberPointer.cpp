@@ -8,7 +8,6 @@
 
 #include "MemberPointer.h"
 #include "Context.h"
-#include "FunctionPointer.h"
 #include "Program.h"
 #include "Record.h"
 
@@ -23,24 +22,17 @@ std::optional<Pointer> MemberPointer::toPointer(const Context &Ctx) const {
   if (!Base.isBlockPointer())
     return std::nullopt;
 
-  unsigned BlockMDSize = Base.block()->getDescriptor()->getMetadataSize();
+  std::optional<Pointer> MaybeCastedBase = getCastedBase(Ctx);
+  if (!MaybeCastedBase)
+    return std::nullopt;
 
-  if (PtrOffset >= 0) {
-    // If the resulting base would be too small, return nullopt.
-    if (Base.BS.Base < static_cast<unsigned>(PtrOffset) ||
-        (Base.BS.Base - PtrOffset < BlockMDSize))
-      return std::nullopt;
-  }
-
-  Pointer CastedBase =
-      (PtrOffset < 0 ? Base.atField(-PtrOffset) : Base.atFieldSub(PtrOffset));
+  Pointer CastedBase = *MaybeCastedBase;
 
   const Record *BaseRecord = CastedBase.getRecord();
   if (!BaseRecord)
     return std::nullopt;
 
   unsigned Offset = 0;
-  Offset += BlockMDSize;
 
   if (const auto *FD = dyn_cast<FieldDecl>(getDecl())) {
     if (FD->getParent() == BaseRecord->getDecl())
@@ -76,9 +68,25 @@ std::optional<Pointer> MemberPointer::toPointer(const Context &Ctx) const {
   return Pointer(const_cast<Block *>(Base.block()), Offset, Offset);
 }
 
-FunctionPointer MemberPointer::toFunctionPointer(const Context &Ctx) const {
-  return FunctionPointer(
-      Ctx.getProgram().getFunction(cast<FunctionDecl>(getDecl())));
+std::optional<Pointer> MemberPointer::getCastedBase(const Context &Ctx) const {
+  if (!Base.isBlockPointer())
+    return std::nullopt;
+
+  const Record *BaseRecord = Base.getRecord();
+  const CXXRecordDecl *RecordDecl = getRecordDecl();
+
+  if (!RecordDecl || BaseRecord->getDecl() == RecordDecl)
+    return Base;
+
+  if (cast<CXXRecordDecl>(BaseRecord->getDecl())->isDerivedFrom(RecordDecl)) {
+    unsigned Offset = Ctx.collectBaseOffset(RecordDecl, BaseRecord->getDecl());
+    return Base.atField(Offset);
+  }
+
+  unsigned Offset = Ctx.collectBaseOffset(BaseRecord->getDecl(), RecordDecl);
+  if (Offset > Base.getByteOffset())
+    return std::nullopt;
+  return Base.atFieldSub(Offset);
 }
 
 APValue MemberPointer::toAPValue(const ASTContext &ASTCtx) const {
@@ -95,8 +103,20 @@ APValue MemberPointer::toAPValue(const ASTContext &ASTCtx) const {
 
 ComparisonCategoryResult
 MemberPointer::compare(const MemberPointer &RHS) const {
-  if (this->getDecl() == RHS.getDecl()) {
+  assert(!isZero());
+  assert(!RHS.isZero());
 
+  const auto getCmpDecl = [](const MemberPointer &P) -> const Decl * {
+    const Decl *D = P.getDecl()->getMostRecentDecl();
+    if (const auto *FD = dyn_cast<FieldDecl>(D))
+      D = FD->getFirstDecl();
+    return D;
+  };
+
+  const Decl *LHSCmpDecl = getCmpDecl(*this);
+  const Decl *RHSCmpDecl = getCmpDecl(RHS);
+
+  if (LHSCmpDecl == RHSCmpDecl) {
     if (this->PathLength != RHS.PathLength)
       return ComparisonCategoryResult::Unordered;
 

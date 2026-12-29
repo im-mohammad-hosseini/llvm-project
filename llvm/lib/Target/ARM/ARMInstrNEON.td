@@ -2638,6 +2638,7 @@ class N2VLInt<bits<2> op24_23, bits<2> op21_20, bits<2> op19_18,
         [(set QPR:$Vd, (TyQ (IntOp (TyD DPR:$Vm))))]>;
 
 // 2-register shuffles (VTRN/VZIP/VUZP), both double- and quad-register.
+let hasSideEffects = 0 in {
 class N2VDShuffle<bits<2> op19_18, bits<5> op11_7, string OpcodeStr, string Dt>
   : N2V<0b11, 0b11, op19_18, 0b10, op11_7, 0, 0, (outs DPR:$Vd, DPR:$Vm),
         (ins DPR:$src1, DPR:$src2), IIC_VPERMD,
@@ -2648,6 +2649,7 @@ class N2VQShuffle<bits<2> op19_18, bits<5> op11_7,
   : N2V<0b11, 0b11, op19_18, 0b10, op11_7, 1, 0, (outs QPR:$Vd, QPR:$Vm),
         (ins QPR:$src1, QPR:$src2), itin, OpcodeStr, Dt, "$Vd, $Vm",
         "$src1 = $Vd, $src2 = $Vm", []>;
+}
 
 // Basic 3-register operations: double- and quad-register.
 class N3VD<bit op24, bit op23, bits<2> op21_20, bits<4> op11_8, bit op4,
@@ -4781,34 +4783,36 @@ def : Pat<(v2i64 (ssubsat (v2i64 QPR:$src1),
 }
 
 // Fused Vector Multiply-Accumulate and Fused Multiply-Subtract Operations.
+let AddedComplexity = 1 in {
 def  VFMAfd   : N3VDMulOp<0, 0, 0b00, 0b1100, 1, IIC_VFMACD, "vfma", "f32",
-                          v2f32, fmul_su, fadd_mlx>,
+                          v2f32, fmul_su_contract, fadd_mlx_contract>,
                 Requires<[HasNEON,HasVFP4,UseFusedMAC]>;
 
 def  VFMAfq   : N3VQMulOp<0, 0, 0b00, 0b1100, 1, IIC_VFMACQ, "vfma", "f32",
-                          v4f32, fmul_su, fadd_mlx>,
+                          v4f32, fmul_su_contract, fadd_mlx_contract>,
                 Requires<[HasNEON,HasVFP4,UseFusedMAC]>;
 def  VFMAhd   : N3VDMulOp<0, 0, 0b01, 0b1100, 1, IIC_VFMACD, "vfma", "f16",
-                          v4f16, fmul, fadd>,
+                          v4f16, fmul_contract, fadd_contract>,
                 Requires<[HasNEON,HasFullFP16,UseFusedMAC]>;
 
 def  VFMAhq   : N3VQMulOp<0, 0, 0b01, 0b1100, 1, IIC_VFMACQ, "vfma", "f16",
-                          v8f16, fmul, fadd>,
+                          v8f16, fmul_contract, fadd_contract>,
                 Requires<[HasNEON,HasFullFP16,UseFusedMAC]>;
 
 //   Fused Vector Multiply Subtract (floating-point)
 def  VFMSfd   : N3VDMulOp<0, 0, 0b10, 0b1100, 1, IIC_VFMACD, "vfms", "f32",
-                          v2f32, fmul_su, fsub_mlx>,
+                          v2f32, fmul_su_contract, fsub_mlx_contract>,
                 Requires<[HasNEON,HasVFP4,UseFusedMAC]>;
 def  VFMSfq   : N3VQMulOp<0, 0, 0b10, 0b1100, 1, IIC_VFMACQ, "vfms", "f32",
-                          v4f32, fmul_su, fsub_mlx>,
+                          v4f32, fmul_su_contract, fsub_mlx_contract>,
                 Requires<[HasNEON,HasVFP4,UseFusedMAC]>;
 def  VFMShd   : N3VDMulOp<0, 0, 0b11, 0b1100, 1, IIC_VFMACD, "vfms", "f16",
-                          v4f16, fmul, fsub>,
+                          v4f16, fmul_contract, fsub_contract>,
                 Requires<[HasNEON,HasFullFP16,UseFusedMAC]>;
 def  VFMShq   : N3VQMulOp<0, 0, 0b11, 0b1100, 1, IIC_VFMACQ, "vfms", "f16",
-                          v8f16, fmul, fsub>,
+                          v8f16, fmul_contract, fsub_contract>,
                 Requires<[HasNEON,HasFullFP16,UseFusedMAC]>;
+}
 
 // Match @llvm.fma.* intrinsics
 def : Pat<(v4f16 (fma DPR:$Vn, DPR:$Vm, DPR:$src1)),
@@ -4867,6 +4871,7 @@ multiclass DOTI<string opc, string dt, bit Q, bit U, RegisterClass Ty,
     let Constraints = "$dst = $Vd";
     let Predicates = [HasDotProd];
     let DecoderNamespace = "VFPV8";
+    let hasSideEffects = 0;
   }
 
   def : Pat<
@@ -5087,9 +5092,11 @@ multiclass N3VCP8ComplexTiedLane<bit op4, string OpcodeStr> {
   }
 }
 
+let hasSideEffects = 0 in {
 defm VCMLA : N3VCP8ComplexTied<1, 0, "vcmla">;
 defm VCADD : N3VCP8ComplexOdd<1, 0, 0, "vcadd">;
 defm VCMLA : N3VCP8ComplexTiedLane<0, "vcmla">;
+}
 
 let Predicates = [HasNEON,HasV8_3a,HasFullFP16] in {
   def : Pat<(v4f16 (int_arm_neon_vcadd_rot90 (v4f16 DPR:$Rn), (v4f16 DPR:$Rm))),
@@ -5559,7 +5566,7 @@ def : Pat<(v16i8 (vnotq QPR:$src)),
 
 // The TwoAddress pass will not go looking for equivalent operations
 // with different register constraints; it just inserts copies.
-// That is why pseudo VBSP implemented. Is is expanded later into
+// That is why pseudo VBSP implemented. It is expanded later into
 // VBIT/VBIF/VBSL taking into account register constraints to avoid copies.
 def  VBSPd : PseudoNeonI<(outs DPR:$Vd), (ins DPR:$src1, DPR:$Vn, DPR:$Vm),
                          IIC_VBINiD, "", []>;
@@ -5627,6 +5634,8 @@ def : Pat<(v2i64 (or (and QPR:$Vn, QPR:$Vd),
           (VBSPq QPR:$Vd, QPR:$Vn, QPR:$Vm)>;
 }
 
+let hasSideEffects = 0 in {
+
 //   VBSL     : Vector Bitwise Select
 def  VBSLd    : N3VX<1, 0, 0b01, 0b0001, 0, 1, (outs DPR:$Vd),
                      (ins DPR:$src1, DPR:$Vn, DPR:$Vm),
@@ -5665,6 +5674,8 @@ def  VBITq    : N3VX<1, 0, 0b10, 0b0001, 1, 1,
                      N3RegFrm, IIC_VBINiQ,
                      "vbit", "$Vd, $Vn, $Vm", "$src1 = $Vd",
                      []>;
+
+} // hasSideEffects = 0
 
 // Vector Absolute Differences.
 
@@ -6220,7 +6231,7 @@ defm VQNEG    : N2VInt_QHS<0b11, 0b11, 0b00, 0b01111, 0,
 //   VCLS     : Vector Count Leading Sign Bits
 defm VCLS     : N2VInt_QHS<0b11, 0b11, 0b00, 0b01000, 0,
                            IIC_VCNTiD, IIC_VCNTiQ, "vcls", "s",
-                           int_arm_neon_vcls>;
+                           ctls>;
 //   VCLZ     : Vector Count Leading Zeros
 defm VCLZ     : N2VInt_QHS<0b11, 0b11, 0b00, 0b01001, 0,
                            IIC_VCNTiD, IIC_VCNTiQ, "vclz", "i",
@@ -6801,11 +6812,11 @@ defm VMOVN    : N2VN_HSD<0b11,0b11,0b10,0b00100,0,0, IIC_VMOVN,
                          "vmovn", "i", trunc>;
 //   VQMOVN   : Vector Saturating Narrowing Move
 defm VQMOVNs  : N2VNInt_HSD<0b11,0b11,0b10,0b00101,0,0, IIC_VQUNAiD,
-                            "vqmovn", "s", int_arm_neon_vqmovns>;
+                            "vqmovn", "s", truncssat_s>;
 defm VQMOVNu  : N2VNInt_HSD<0b11,0b11,0b10,0b00101,1,0, IIC_VQUNAiD,
-                            "vqmovn", "u", int_arm_neon_vqmovnu>;
+                            "vqmovn", "u", truncusat_u>;
 defm VQMOVNsu : N2VNInt_HSD<0b11,0b11,0b10,0b00100,1,0, IIC_VQUNAiD,
-                            "vqmovun", "s", int_arm_neon_vqmovnsu>;
+                            "vqmovun", "s", truncssat_u>;
 //   VMOVL    : Vector Lengthening Move
 defm VMOVLs   : N2VL_QHS<0b01,0b10100,0,1, "vmovl", "s", sext>;
 defm VMOVLu   : N2VL_QHS<0b11,0b10100,0,1, "vmovl", "u", zext>;
@@ -6862,6 +6873,29 @@ def  VCVTs2hq : N2VQ<0b11, 0b11, 0b01, 0b11, 0b01100, 0, "vcvt", "f16.s16",
 def  VCVTu2hq : N2VQ<0b11, 0b11, 0b01, 0b11, 0b01101, 0, "vcvt", "f16.u16",
                      v8f16, v8i16, uint_to_fp>,
                 Requires<[HasNEON, HasFullFP16]>;
+
+// VCVT to integer rounds toward zero, saturates and converts NaN to 0, which
+// is fp_to_[su]int_sat at the element width.
+let Predicates = [HasNEON] in {
+  def : Pat<(v2i32 (fp_to_sint_sat (v2f32 DPR:$a), i32)),
+            (VCVTf2sd DPR:$a)>;
+  def : Pat<(v2i32 (fp_to_uint_sat (v2f32 DPR:$a), i32)),
+            (VCVTf2ud DPR:$a)>;
+  def : Pat<(v4i32 (fp_to_sint_sat (v4f32 QPR:$a), i32)),
+            (VCVTf2sq QPR:$a)>;
+  def : Pat<(v4i32 (fp_to_uint_sat (v4f32 QPR:$a), i32)),
+            (VCVTf2uq QPR:$a)>;
+}
+let Predicates = [HasNEON, HasFullFP16] in {
+  def : Pat<(v4i16 (fp_to_sint_sat (v4f16 DPR:$a), i16)),
+            (VCVTh2sd DPR:$a)>;
+  def : Pat<(v4i16 (fp_to_uint_sat (v4f16 DPR:$a), i16)),
+            (VCVTh2ud DPR:$a)>;
+  def : Pat<(v8i16 (fp_to_sint_sat (v8f16 QPR:$a), i16)),
+            (VCVTh2sq QPR:$a)>;
+  def : Pat<(v8i16 (fp_to_uint_sat (v8f16 QPR:$a), i16)),
+            (VCVTh2uq QPR:$a)>;
+}
 
 // VCVT{A, N, P, M}
 multiclass VCVT_FPI<string op, bits<3> op10_8, SDPatternOperator IntS,
@@ -7078,7 +7112,7 @@ def VREV16q8  : VREV16Q<0b00, "vrev16", "8", v16i8>;
 //  Aligned extractions: really just dropping registers
 
 class AlignedVEXTq<ValueType DestTy, ValueType SrcTy, SDNodeXForm LaneCVT>
-      : Pat<(DestTy (vector_extract_subvec (SrcTy QPR:$src), (i32 imm:$start))),
+      : Pat<(DestTy (extract_subvector (SrcTy QPR:$src), (i32 imm:$start))),
              (EXTRACT_SUBREG (SrcTy QPR:$src), (LaneCVT imm:$start))>,
         Requires<[HasNEON]>;
 
@@ -7349,12 +7383,12 @@ multiclass VRINT_FPI<string op, bits<3> op9_7, SDPatternOperator Int> {
   }
 }
 
-defm VRINTNN : VRINT_FPI<"n", 0b000, froundeven>;
-defm VRINTXN : VRINT_FPI<"x", 0b001, frint>;
-defm VRINTAN : VRINT_FPI<"a", 0b010, fround>;
-defm VRINTZN : VRINT_FPI<"z", 0b011, ftrunc>;
-defm VRINTMN : VRINT_FPI<"m", 0b101, ffloor>;
-defm VRINTPN : VRINT_FPI<"p", 0b111, fceil>;
+defm VRINTNN : VRINT_FPI<"n", 0b000, any_froundeven>;
+defm VRINTXN : VRINT_FPI<"x", 0b001, frint>; // vector VRINTX ignores FPSCR.RM
+defm VRINTAN : VRINT_FPI<"a", 0b010, any_fround>;
+defm VRINTZN : VRINT_FPI<"z", 0b011, any_ftrunc>;
+defm VRINTMN : VRINT_FPI<"m", 0b101, any_ffloor>;
+defm VRINTPN : VRINT_FPI<"p", 0b111, any_fceil>;
 
 // Cryptography instructions
 let PostEncoderMethod = "NEONThumb2DataIPostEncoder",
@@ -7464,7 +7498,7 @@ class N3VSPatFP16<SDNode OpNode, NeonI Inst>
                  (v4f16 (COPY_TO_REGCLASS (v4f16 (IMPLICIT_DEF)), DPR_VFP2)),
                  HPR:$b, ssub_0)), DPR_VFP2)), ssub_0)>;
 
-class N3VSMulOpPat<SDNode MulNode, SDNode OpNode, NeonI Inst>
+class N3VSMulOpPat<SDPatternOperator MulNode, SDPatternOperator OpNode, NeonI Inst>
   : NEONFPPat<(f32 (OpNode SPR:$acc, (f32 (MulNode SPR:$a, SPR:$b)))),
               (EXTRACT_SUBREG
                (v2f32 (COPY_TO_REGCLASS (Inst
@@ -7500,9 +7534,9 @@ def : N3VSMulOpPat<fmul, fadd, VMLAfd>,
       Requires<[HasNEON, UseNEONForFP, UseFPVMLx]>;
 def : N3VSMulOpPat<fmul, fsub, VMLSfd>,
       Requires<[HasNEON, UseNEONForFP, UseFPVMLx]>;
-def : N3VSMulOpPat<fmul, fadd, VFMAfd>,
+def : N3VSMulOpPat<fmul_contract, fadd_contract, VFMAfd>,
       Requires<[HasVFP4, UseNEONForFP, UseFusedMAC]>;
-def : N3VSMulOpPat<fmul, fsub, VFMSfd>,
+def : N3VSMulOpPat<fmul_contract, fsub_contract, VFMSfd>,
       Requires<[HasVFP4, UseNEONForFP, UseFusedMAC]>;
 def : N2VSPat<fabs, VABSfd>;
 def : N2VSPat<fneg, VNEGfd>;
@@ -7531,7 +7565,7 @@ def : VFPPat<(f64 (uint_to_fp (extractelt (v4i32 QPR:$src), imm:$lane))),
 def : Pat<(f32 (bitconvert GPR:$a)),
           (EXTRACT_SUBREG (VMOVDRR GPR:$a, GPR:$a), ssub_0)>,
         Requires<[HasNEON, DontUseVMOVSR]>;
-def : Pat<(arm_vmovsr GPR:$a),
+def : Pat<(f32 (arm_vmovsr GPR:$a)),
           (EXTRACT_SUBREG (VMOVDRR GPR:$a, GPR:$a), ssub_0)>,
         Requires<[HasNEON, DontUseVMOVSR]>;
 
@@ -8121,19 +8155,19 @@ let Predicates = [HasNEON,IsBE] in {
 
 let Predicates = [HasNEON] in {
 def : Pat<(v2i64 (concat_vectors DPR:$Dn, DPR:$Dm)),
-          (REG_SEQUENCE QPR, DPR:$Dn, dsub_0, DPR:$Dm, dsub_1)>;
+          (INSERT_SUBREG (INSERT_SUBREG (IMPLICIT_DEF), DPR:$Dn, dsub_0), DPR:$Dm, dsub_1)>;
 def : Pat<(v4i32 (concat_vectors DPR:$Dn, DPR:$Dm)),
-          (REG_SEQUENCE QPR, DPR:$Dn, dsub_0, DPR:$Dm, dsub_1)>;
+          (INSERT_SUBREG (INSERT_SUBREG (IMPLICIT_DEF), DPR:$Dn, dsub_0), DPR:$Dm, dsub_1)>;
 def : Pat<(v8i16 (concat_vectors DPR:$Dn, DPR:$Dm)),
-          (REG_SEQUENCE QPR, DPR:$Dn, dsub_0, DPR:$Dm, dsub_1)>;
+          (INSERT_SUBREG (INSERT_SUBREG (IMPLICIT_DEF), DPR:$Dn, dsub_0), DPR:$Dm, dsub_1)>;
 def : Pat<(v16i8 (concat_vectors DPR:$Dn, DPR:$Dm)),
-          (REG_SEQUENCE QPR, DPR:$Dn, dsub_0, DPR:$Dm, dsub_1)>;
+          (INSERT_SUBREG (INSERT_SUBREG (IMPLICIT_DEF), DPR:$Dn, dsub_0), DPR:$Dm, dsub_1)>;
 def : Pat<(v4f32 (concat_vectors DPR:$Dn, DPR:$Dm)),
-          (REG_SEQUENCE QPR, DPR:$Dn, dsub_0, DPR:$Dm, dsub_1)>;
+          (INSERT_SUBREG (INSERT_SUBREG (IMPLICIT_DEF), DPR:$Dn, dsub_0), DPR:$Dm, dsub_1)>;
 def : Pat<(v8f16 (concat_vectors DPR:$Dn, DPR:$Dm)),
-          (REG_SEQUENCE QPR, DPR:$Dn, dsub_0, DPR:$Dm, dsub_1)>;
+          (INSERT_SUBREG (INSERT_SUBREG (IMPLICIT_DEF), DPR:$Dn, dsub_0), DPR:$Dm, dsub_1)>;
 def : Pat<(v8bf16 (concat_vectors DPR:$Dn, DPR:$Dm)),
-          (REG_SEQUENCE QPR, DPR:$Dn, dsub_0, DPR:$Dm, dsub_1)>;
+          (INSERT_SUBREG (INSERT_SUBREG (IMPLICIT_DEF), DPR:$Dn, dsub_0), DPR:$Dm, dsub_1)>;
 }
 
 //===----------------------------------------------------------------------===//
@@ -9233,6 +9267,7 @@ multiclass BF16VDOTI<bit Q, RegisterClass RegTy, string opc, ValueType AccumTy,
     let Constraints = "$dst = $Vd";
     let AsmString = !strconcat(opc, ".bf16", "\t$Vd, $Vn, $Vm$lane");
     let DecoderNamespace = "VFPV8";
+    let hasSideEffects = 0;
   }
 
   def : Pat<
@@ -9289,6 +9324,7 @@ multiclass VBF16MALQI<bit T, string suffix, SDPatternOperator OpNode> {
   let Inst{3} = idx{0};
   let Constraints = "$dst = $Vd";
   let DecoderNamespace = "VFPV8";
+  let hasSideEffects = 0;
   }
 
   def : Pat<
@@ -9306,8 +9342,9 @@ multiclass VBF16MALQI<bit T, string suffix, SDPatternOperator OpNode> {
 defm VBF16MALTQI: VBF16MALQI<1, "t", int_arm_neon_bfmlalt>;
 defm VBF16MALBQI: VBF16MALQI<0, "b", int_arm_neon_bfmlalb>;
 
+let hasSideEffects = 0 in
 def BF16_VCVT :  N2V<0b11, 0b11, 0b01, 0b10, 0b01100, 1, 0,
                     (outs DPR:$Vd), (ins QPR:$Vm),
                     NoItinerary, "vcvt", "bf16.f32", "$Vd, $Vm", "", []>;
-}
+} // Predicates = [HasBF16, HasNEON]
 // End of BFloat16 instructions

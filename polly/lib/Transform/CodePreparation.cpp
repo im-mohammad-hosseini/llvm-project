@@ -17,7 +17,6 @@
 
 #include "polly/CodePreparation.h"
 #include "polly/Support/ScopHelper.h"
-#include "llvm/Analysis/DominanceFrontier.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/RegionInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
@@ -35,8 +34,7 @@ static bool runCodePreprationImpl(Function &F, DominatorTree *DT, LoopInfo *LI,
     ++I;
 
   // Abort if not necessary to split
-  if (I->isTerminator() && isa<BranchInst>(I) &&
-      cast<BranchInst>(I)->isUnconditional())
+  if (isa<UncondBrInst>(I))
     return false;
 
   // splitBlock updates DT, LI and RI.

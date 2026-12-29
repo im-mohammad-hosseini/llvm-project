@@ -379,8 +379,8 @@ public:
 
   uint64_t getLDSTAddr() const;
 
-  static bool classof(const SectionBase *d) {
-    return d->kind() == InputSectionBase::Synthetic && d->name == ".text.patch";
+  static bool classof(const InputSection *d) {
+    return d->kind() == InputSection::Synthetic && d->name() == ".text.patch";
   }
 
   // The Section we are patching.
@@ -445,7 +445,7 @@ void AArch64Err843419Patcher::init() {
         continue;
       if (!def->isSection() && !isCodeMapSymbol(def) && !isDataMapSymbol(def))
         continue;
-      if (auto *sec = dyn_cast_or_null<InputSection>(def->section)) {
+      if (auto *sec = def->section; sec && sec->isDirectToOS()) {
         if (def->isSection())
           sectionMap[sec].first = def;
         else if (sec->flags & SHF_EXECINSTR)
@@ -539,9 +539,9 @@ static void implementPatch(Ctx &ctx, uint64_t adrpAddr, uint64_t patcheeOffset,
   // Case 1: R_AARCH64_JUMP26 branch relocation. We have already patched this
   // instance of the erratum on a previous patch and altered the relocation. We
   // have nothing more to do.
-  // Case 2: A TLS Relaxation R_RELAX_TLS_IE_TO_LE. In this case the ADRP that
-  // we read will be transformed into a MOVZ later so we actually don't match
-  // the sequence and have nothing more to do.
+  // Case 2: A TLS IE to LE optimization. In this case the ADRP that we read
+  // will be transformed into a MOVZ later so we actually don't match the
+  // sequence and have nothing more to do.
   // Case 3: A load/store register (unsigned immediate) class relocation. There
   // are two of these R_AARCH_LD64_ABS_LO12_NC and R_AARCH_LD64_GOT_LO12_NC and
   // they are both absolute. We need to add the same relocation to the patch,
@@ -551,8 +551,12 @@ static void implementPatch(Ctx &ctx, uint64_t adrpAddr, uint64_t patcheeOffset,
   auto relIt = llvm::find_if(isec->relocs(), [=](const Relocation &r) {
     return r.offset == patcheeOffset;
   });
+  // Detect and skip Case 1 and Case 2 above.
   if (relIt != isec->relocs().end() &&
-      (relIt->type == R_AARCH64_JUMP26 || relIt->expr == R_RELAX_TLS_IE_TO_LE))
+      (relIt->type == R_AARCH64_JUMP26 ||
+       ((relIt->type == R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21 ||
+         relIt->type == R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC) &&
+        relIt->expr == R_TPREL)))
     return;
 
   Log(ctx) << "detected cortex-a53-843419 erratum sequence starting at " <<
@@ -592,7 +596,9 @@ AArch64Err843419Patcher::patchInputSectionDescription(
         isec, std::make_pair(nullptr, SmallVector<Defined *, 0>{}));
     auto &[sectionSym, mapSyms] = it->second;
     if (inserted || sectionSym == nullptr)
-      sectionSym = addSyntheticLocal(ctx, "", STT_SECTION, 0, 0, *isec);
+      // Use STT_NOTYPE rather than STT_SECTION as we are running after
+      // all non OutputSection STT_SECTION symbols have been removed.
+      sectionSym = addSyntheticLocal(ctx, "", STT_NOTYPE, 0, 0, *isec);
 
     auto codeSym = mapSyms.begin();
     while (codeSym != mapSyms.end()) {

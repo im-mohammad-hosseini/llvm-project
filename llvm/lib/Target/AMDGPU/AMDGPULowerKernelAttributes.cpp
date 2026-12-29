@@ -15,6 +15,7 @@
 #include "AMDGPU.h"
 #include "Utils/AMDGPUBaseInfo.h"
 #include "llvm/Analysis/ConstantFolding.h"
+#include "llvm/Analysis/InstructionSimplify.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/CodeGen/Passes.h"
 #include "llvm/IR/Constants.h"
@@ -57,6 +58,8 @@ enum ImplicitArgOffsets {
   HIDDEN_REMAINDER_X = 18,
   HIDDEN_REMAINDER_Y = 20,
   HIDDEN_REMAINDER_Z = 22,
+
+  GRID_DIMS = 64
 };
 
 class AMDGPULowerKernelAttributes : public ModulePass {
@@ -82,18 +85,79 @@ Function *getBasePtrIntrinsic(Module &M, bool IsV5OrAbove) {
 
 } // end anonymous namespace
 
-static void annotateGridSizeLoadWithRangeMD(LoadInst *Load,
+static bool annotateGridSizeLoadWithRangeMD(LoadInst *Load,
                                             uint32_t MaxNumGroups) {
   if (MaxNumGroups == 0 || MaxNumGroups == std::numeric_limits<uint32_t>::max())
-    return;
+    return false;
 
   if (!Load->getType()->isIntegerTy(32))
-    return;
+    return false;
 
   // TODO: If there is existing range metadata, preserve it if it is stricter.
+  if (Load->hasMetadata(LLVMContext::MD_range))
+    return false;
+
   MDBuilder MDB(Load->getContext());
   MDNode *Range = MDB.createRange(APInt(32, 1), APInt(32, MaxNumGroups + 1));
   Load->setMetadata(LLVMContext::MD_range, Range);
+  return true;
+}
+
+static bool annotateGroupSizeLoadWithRangeMD(LoadInst *Load, bool IsRemainder) {
+  if (!Load->getType()->isIntegerTy(16))
+    return false;
+
+  // TODO: If there is existing range metadata, preserve it if it is stricter.
+  if (Load->hasMetadata(LLVMContext::MD_range))
+    return false;
+
+  MDBuilder MDB(Load->getContext());
+  MDNode *Range = MDB.createRange(
+      APInt(16, !IsRemainder),
+      APInt(16, AMDGPU::getMaxFlatWorkGroupSize() + 1 - IsRemainder));
+  Load->setMetadata(LLVMContext::MD_range, Range);
+  return true;
+}
+
+static bool annotateGridDimsLoadWithRangeMD(LoadInst *Load,
+                                            unsigned KnownNumGridDims) {
+  IntegerType *Ty = dyn_cast<IntegerType>(Load->getType());
+  if (!Ty || Ty->getBitWidth() < 3)
+    return false;
+
+  if (KnownNumGridDims == 3) {
+    Load->replaceAllUsesWith(ConstantInt::get(Load->getType(), 3));
+    return true;
+  }
+
+  // TODO: If there is existing range metadata, preserve it if it is stricter.
+  if (Load->hasMetadata(LLVMContext::MD_range))
+    return false;
+
+  unsigned LowerBound = KnownNumGridDims == 2 ? 2 : 1;
+  MDBuilder MDB(Load->getContext());
+  MDNode *Range = MDB.createRange(APInt(Ty->getBitWidth(), LowerBound),
+                                  APInt(Ty->getBitWidth(), 4));
+  Load->setMetadata(LLVMContext::MD_range, Range);
+  return true;
+}
+
+/// Compute the known number of grid dimensions based on !reqd_work_group_size
+/// metadata. Returns 3 if the grid is known to be exactly 3-D, 2 if it is
+/// known to be at least 2-D, or 0 if nothing more than the default [1, 3]
+/// range can be deduced.
+static unsigned computeNumGridDims(const MDNode *ReqdWorkGroupSize) {
+  ConstantInt *KnownZ =
+      mdconst::extract<ConstantInt>(ReqdWorkGroupSize->getOperand(2));
+  if (KnownZ->getZExtValue() != 1)
+    return 3;
+
+  ConstantInt *KnownY =
+      mdconst::extract<ConstantInt>(ReqdWorkGroupSize->getOperand(1));
+  if (KnownY->getZExtValue() != 1)
+    return 2;
+
+  return 0;
 }
 
 static bool processUse(CallInst *CI, bool IsV5OrAbove) {
@@ -103,17 +167,11 @@ static bool processUse(CallInst *CI, bool IsV5OrAbove) {
   const bool HasReqdWorkGroupSize = MD && MD->getNumOperands() == 3;
 
   const bool HasUniformWorkGroupSize =
-      F->getFnAttribute("uniform-work-group-size").getValueAsBool();
+      F->hasFnAttribute("uniform-work-group-size");
 
   SmallVector<unsigned> MaxNumWorkgroups =
       AMDGPU::getIntegerVecAttribute(*F, "amdgpu-max-num-workgroups",
                                      /*Size=*/3, /*DefaultVal=*/0);
-
-  if (!HasReqdWorkGroupSize && !HasUniformWorkGroupSize &&
-      !Intrinsic::getDeclarationIfExists(CI->getModule(),
-                                         Intrinsic::amdgcn_dispatch_ptr) &&
-      none_of(MaxNumWorkgroups, [](unsigned X) { return X != 0; }))
-    return false;
 
   Value *BlockCounts[3] = {nullptr, nullptr, nullptr};
   Value *GroupSizes[3] = {nullptr, nullptr, nullptr};
@@ -121,6 +179,9 @@ static bool processUse(CallInst *CI, bool IsV5OrAbove) {
   Value *GridSizes[3] = {nullptr, nullptr, nullptr};
 
   const DataLayout &DL = F->getDataLayout();
+  bool MadeChange = false;
+
+  unsigned KnownNumGridDims = HasReqdWorkGroupSize ? computeNumGridDims(MD) : 0;
 
   // We expect to see several GEP users, casted to the appropriate type and
   // loaded.
@@ -155,44 +216,64 @@ static bool processUse(CallInst *CI, bool IsV5OrAbove) {
       case HIDDEN_BLOCK_COUNT_X:
         if (LoadSize == 4) {
           BlockCounts[0] = Load;
-          annotateGridSizeLoadWithRangeMD(Load, MaxNumWorkgroups[0]);
+          MadeChange |=
+              annotateGridSizeLoadWithRangeMD(Load, MaxNumWorkgroups[0]);
         }
         break;
       case HIDDEN_BLOCK_COUNT_Y:
         if (LoadSize == 4) {
           BlockCounts[1] = Load;
-          annotateGridSizeLoadWithRangeMD(Load, MaxNumWorkgroups[1]);
+          MadeChange |=
+              annotateGridSizeLoadWithRangeMD(Load, MaxNumWorkgroups[1]);
         }
         break;
       case HIDDEN_BLOCK_COUNT_Z:
         if (LoadSize == 4) {
           BlockCounts[2] = Load;
-          annotateGridSizeLoadWithRangeMD(Load, MaxNumWorkgroups[2]);
+          MadeChange |=
+              annotateGridSizeLoadWithRangeMD(Load, MaxNumWorkgroups[2]);
         }
         break;
       case HIDDEN_GROUP_SIZE_X:
-        if (LoadSize == 2)
+        if (LoadSize == 2) {
           GroupSizes[0] = Load;
+          MadeChange |= annotateGroupSizeLoadWithRangeMD(Load, false);
+        }
         break;
       case HIDDEN_GROUP_SIZE_Y:
-        if (LoadSize == 2)
+        if (LoadSize == 2) {
           GroupSizes[1] = Load;
+          MadeChange |= annotateGroupSizeLoadWithRangeMD(Load, false);
+        }
         break;
       case HIDDEN_GROUP_SIZE_Z:
-        if (LoadSize == 2)
+        if (LoadSize == 2) {
           GroupSizes[2] = Load;
+          MadeChange |= annotateGroupSizeLoadWithRangeMD(Load, false);
+        }
         break;
       case HIDDEN_REMAINDER_X:
-        if (LoadSize == 2)
+        if (LoadSize == 2) {
           Remainders[0] = Load;
+          MadeChange |= annotateGroupSizeLoadWithRangeMD(Load, true);
+        }
         break;
       case HIDDEN_REMAINDER_Y:
-        if (LoadSize == 2)
+        if (LoadSize == 2) {
           Remainders[1] = Load;
+          MadeChange |= annotateGroupSizeLoadWithRangeMD(Load, true);
+        }
         break;
       case HIDDEN_REMAINDER_Z:
-        if (LoadSize == 2)
+        if (LoadSize == 2) {
           Remainders[2] = Load;
+          MadeChange |= annotateGroupSizeLoadWithRangeMD(Load, true);
+        }
+        break;
+
+      case GRID_DIMS:
+        if (LoadSize <= 2)
+          MadeChange |= annotateGridDimsLoadWithRangeMD(Load, KnownNumGridDims);
         break;
       default:
         break;
@@ -229,7 +310,6 @@ static bool processUse(CallInst *CI, bool IsV5OrAbove) {
     }
   }
 
-  bool MadeChange = false;
   if (IsV5OrAbove && HasUniformWorkGroupSize) {
     // Under v5  __ockl_get_local_size returns the value computed by the
     // expression:
@@ -251,12 +331,39 @@ static bool processUse(CallInst *CI, bool IsV5OrAbove) {
                  : (I == 1 ? m_Intrinsic<Intrinsic::amdgcn_workgroup_id_y>()
                            : m_Intrinsic<Intrinsic::amdgcn_workgroup_id_z>());
 
-      for (User *ICmp : BlockCount->users()) {
+      SmallVector<Instruction *, 2> ICmps;
+      for (User *ICmp : BlockCount->users())
         if (match(ICmp, m_SpecificICmp(ICmpInst::ICMP_ULT, GroupIDIntrin,
-                                       m_Specific(BlockCount)))) {
-          ICmp->replaceAllUsesWith(llvm::ConstantInt::getTrue(ICmp->getType()));
-          MadeChange = true;
-        }
+                                       m_Specific(BlockCount))))
+          ICmps.push_back(cast<Instruction>(ICmp));
+
+      // Simplify through the users as well: a function compiled without
+      // uniform-work-group-size and then inlined here reads its group size
+      // from select(workgroup_id < block_count, group size, remainder), and
+      // this turns that offset back into a constant.
+      for (Instruction *ICmp : ICmps) {
+        replaceAndRecursivelySimplify(ICmp,
+                                      ConstantInt::getTrue(ICmp->getType()));
+        MadeChange = true;
+      }
+    }
+
+    // Pick up the group size loads whose offset has just become constant, so
+    // that the block count upgrade below can see them.
+    for (User *U : CI->users()) {
+      int64_t Offset = 0;
+      if (!U->getType()->isPointerTy() || !U->hasOneUse() ||
+          GetPointerBaseWithConstantOffset(U, Offset, DL) != CI ||
+          Offset < HIDDEN_GROUP_SIZE_X || Offset > HIDDEN_GROUP_SIZE_Z ||
+          Offset % 2 != 0)
+        continue;
+      auto *Load = dyn_cast<LoadInst>(*U->user_begin());
+      if (!Load || !Load->isSimple() || !Load->getType()->isIntegerTy(16))
+        continue;
+      int I = (Offset - HIDDEN_GROUP_SIZE_X) / 2;
+      if (!GroupSizes[I]) {
+        GroupSizes[I] = Load;
+        MadeChange |= annotateGroupSizeLoadWithRangeMD(Load, false);
       }
     }
 
@@ -338,12 +445,12 @@ static bool processUse(CallInst *CI, bool IsV5OrAbove) {
       for (User *U : GroupSize->users()) {
         Instruction *Inst = cast<Instruction>(U);
         if (isa<ZExtInst>(Inst) && !Inst->use_empty())
-          Inst = cast<Instruction>(*Inst->user_begin());
+          Inst = *Inst->user_begin();
 
         using namespace llvm::PatternMatch;
         if (!match(
                 Inst,
-                m_UDiv(m_ZExtOrSelf(m_Load(m_GEP(
+                m_UDiv(m_ZExtOrSelf(m_LoadSimple(m_GEP(
                            m_Intrinsic<Intrinsic::amdgcn_dispatch_ptr>(),
                            m_SpecificInt(GRID_SIZE_X + I * sizeof(uint32_t))))),
                        m_Value())))
@@ -416,10 +523,6 @@ INITIALIZE_PASS_END(AMDGPULowerKernelAttributes, DEBUG_TYPE,
                     "AMDGPU Kernel Attributes", false, false)
 
 char AMDGPULowerKernelAttributes::ID = 0;
-
-ModulePass *llvm::createAMDGPULowerKernelAttributesPass() {
-  return new AMDGPULowerKernelAttributes();
-}
 
 PreservedAnalyses
 AMDGPULowerKernelAttributesPass::run(Function &F, FunctionAnalysisManager &AM) {

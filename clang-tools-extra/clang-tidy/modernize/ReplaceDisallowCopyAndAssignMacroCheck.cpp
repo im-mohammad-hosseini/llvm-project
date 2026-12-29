@@ -35,11 +35,11 @@ public:
     // The first argument to the DISALLOW_COPY_AND_ASSIGN macro is expected to
     // be the class name.
     const Token *ClassNameTok = Args->getUnexpArgument(0);
-    if (Args->ArgNeedsPreexpansion(ClassNameTok, PP))
+    if (MacroArgs::ArgNeedsPreexpansion(ClassNameTok))
       // For now we only support simple argument that don't need to be
       // pre-expanded.
       return;
-    const clang::IdentifierInfo *ClassIdent = ClassNameTok->getIdentifierInfo();
+    const IdentifierInfo *ClassIdent = ClassNameTok->getIdentifierInfo();
     if (!ClassIdent)
       return;
 

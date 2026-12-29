@@ -70,8 +70,17 @@ RT_API_ATTRS void Terminator::CrashHeader() const {
   std::printf("\n");
 #else
   fputc('\n', stderr);
+  // TODO: This should flush the buffers through the RPC interface.
+#if !RT_GPU_TARGET
   // FIXME: re-enable the flush along with the IO enabling.
   io::FlushOutputOnCrash(*this);
+#endif
+#ifdef FLANG_RT_HAVE_CSIGNAL
+  // Print before abort(). Remove the runtime's SIGABRT handler so it does not
+  // print a second trace. Both are compiled only where <csignal> is included.
+  PrintFatalBacktrace("\nError termination. Backtrace:\n");
+  RemoveAbortBacktraceHandler();
+#endif
 #endif
   NotifyOtherImagesOfErrorTermination(EXIT_FAILURE);
 #if defined(RT_DEVICE_COMPILATION)

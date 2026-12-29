@@ -127,8 +127,6 @@ public:
     /// Original IR callsite corresponding to this call, if available.
     const CallBase *CB = nullptr;
 
-    MDNode *KnownCallees = nullptr;
-
     /// The auth-call information in the "ptrauth" bundle, if present.
     std::optional<PtrAuthInfo> PAI;
 
@@ -160,6 +158,9 @@ public:
 
     /// True if this call results in convergent operations.
     bool IsConvergent = true;
+
+    /// True if this call must not be merged with other calls.
+    bool NoMerge = false;
 
     GlobalValue *DeactivationSymbol = nullptr;
   };
@@ -280,7 +281,8 @@ public:
     /// handle the appropriate COPY (either to or from) and mark any
     /// relevant uses/defines as needed.
     virtual void assignValueToReg(Register ValVReg, Register PhysReg,
-                                  const CCValAssign &VA) = 0;
+                                  const CCValAssign &VA,
+                                  ISD::ArgFlagsTy Flags) = 0;
 
     /// The specified value has been assigned to a stack
     /// location. Load or store it there, with appropriate extension
@@ -340,7 +342,8 @@ public:
 
     /// Provides a default implementation for argument handling.
     void assignValueToReg(Register ValVReg, Register PhysReg,
-                          const CCValAssign &VA) override;
+                          const CCValAssign &VA,
+                          ISD::ArgFlagsTy Flags = {}) override;
   };
 
   /// Base class for ValueHandlers used for arguments passed to a function call,

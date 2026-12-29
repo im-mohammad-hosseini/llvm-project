@@ -7,11 +7,10 @@ from lldbsuite.test import lldbutil
 class NavigateHiddenFrameTestCase(TestBase):
     NO_DEBUG_INFO_TESTCASE = True
 
-    @add_test_categories(["libc++"])
     def test(self):
         """Test going up/down a backtrace but we started in a hidden frame."""
         self.build()
-        (target, process, thread, bkpt) = lldbutil.run_to_source_breakpoint(
+        target, process, thread, bkpt = lldbutil.run_to_source_breakpoint(
             self, "Break here", lldb.SBFileSpec("main.cpp")
         )
         # up

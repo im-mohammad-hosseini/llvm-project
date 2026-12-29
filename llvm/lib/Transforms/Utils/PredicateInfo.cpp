@@ -17,6 +17,7 @@
 #include "llvm/Analysis/AssumeBundleQueries.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/IR/AssemblyAnnotationWriter.h"
+#include "llvm/IR/BundleAttributes.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
@@ -220,7 +221,7 @@ class PredicateInfoBuilder {
 
   void processAssume(AssumeInst *, BasicBlock *,
                      SmallVectorImpl<Value *> &OpsToRename);
-  void processBranch(BranchInst *, BasicBlock *,
+  void processBranch(CondBrInst *, BasicBlock *,
                      SmallVectorImpl<Value *> &OpsToRename);
   void processSwitch(SwitchInst *, BasicBlock *,
                      SmallVectorImpl<Value *> &OpsToRename);
@@ -363,12 +364,24 @@ void PredicateInfoBuilder::processAssume(
     AssumeInst *II, BasicBlock *AssumeBB,
     SmallVectorImpl<Value *> &OpsToRename) {
   if (II->hasOperandBundles()) {
-    for (auto BOI : II->bundle_op_infos()) {
-      if (RetainedKnowledge RK = getKnowledgeFromBundle(*II, BOI)) {
-        if (RK.AttrKind == Attribute::NonNull && shouldRename(RK.WasOn))
-          addInfoFor(OpsToRename, RK.WasOn,
-                     new (Allocator) PredicateBundleAssume(RK.WasOn, II,
-                                                           Attribute::NonNull));
+    for (auto OBU : II->operand_bundles()) {
+      switch (getBundleAttrFromOBU(OBU)) {
+      case BundleAttr::NonNull: {
+        auto [Ptr] = getAssumeNonNullInfo(OBU);
+        if (shouldRename(Ptr))
+          addInfoFor(OpsToRename, Ptr,
+                     new (Allocator) PredicateBundleAssume(
+                         Ptr, II, BundleAttr::NonNull, OBU));
+      } break;
+      case BundleAttr::Range: {
+        auto [Val, Range] = getAssumeRangeInfo(OBU);
+        if (shouldRename(Val))
+          addInfoFor(OpsToRename, Val,
+                     new (Allocator) PredicateBundleAssume(
+                         Val, II, BundleAttr::Range, OBU));
+      } break;
+      default:
+        break;
       }
     }
     return;
@@ -409,7 +422,7 @@ void PredicateInfoBuilder::processAssume(
 // Process a block terminating branch, and place relevant operations to be
 // renamed into OpsToRename.
 void PredicateInfoBuilder::processBranch(
-    BranchInst *BI, BasicBlock *BranchBB,
+    CondBrInst *BI, BasicBlock *BranchBB,
     SmallVectorImpl<Value *> &OpsToRename) {
   BasicBlock *FirstBB = BI->getSuccessor(0);
   BasicBlock *SecondBB = BI->getSuccessor(1);
@@ -490,9 +503,7 @@ void PredicateInfoBuilder::buildPredicateInfo() {
     if (!DT.isReachableFromEntry(&BB))
       continue;
 
-    if (auto *BI = dyn_cast<BranchInst>(BB.getTerminator())) {
-      if (!BI->isConditional())
-        continue;
+    if (auto *BI = dyn_cast<CondBrInst>(BB.getTerminator())) {
       // Can't insert conditional information if they all go to the same place.
       if (BI->getSuccessor(0) == BI->getSuccessor(1))
         continue;
@@ -583,6 +594,7 @@ Value *PredicateInfoBuilder::materializeStack(unsigned int &Counter,
 // TODO: Use this algorithm to perform fast single-variable renaming in
 // promotememtoreg and memoryssa.
 void PredicateInfoBuilder::renameUses(SmallVectorImpl<Value *> &OpsToRename) {
+  DebugCounters &DC = F.getContext().getDebugCounters();
   ValueDFS_Compare Compare(DT);
   // Compute liveness, and rename in O(uses) per Op.
   for (auto *Op : OpsToRename) {
@@ -675,7 +687,7 @@ void PredicateInfoBuilder::renameUses(SmallVectorImpl<Value *> &OpsToRename) {
       // with no renaming needed, just skip it.
       if (RenameStack.empty())
         continue;
-      if (!DebugCounter::shouldExecute(RenameCounter)) {
+      if (!DC.shouldExecute(RenameCounter)) {
         LLVM_DEBUG(dbgs() << "Skipping execution due to debug counter\n");
         continue;
       }
@@ -726,10 +738,15 @@ PredicateInfo::PredicateInfo(Function &F, DominatorTree &DT,
 std::optional<PredicateConstraint> PredicateBase::getConstraint() const {
   switch (Type) {
   case PT_BundleAssume: {
-    assert(cast<PredicateBundleAssume>(this)->AttrKind == Attribute::NonNull &&
-           "Cannot handle anything other than NonNull");
-    return {{CmpInst::ICMP_NE, ConstantPointerNull::get(
-                                   cast<PointerType>(OriginalOp->getType()))}};
+    switch (cast<PredicateBundleAssume>(this)->AttrKind) {
+    case BundleAttr::NonNull:
+      return {{CmpInst::ICMP_NE, ConstantPointerNull::get(cast<PointerType>(
+                                     OriginalOp->getType()))}};
+    case BundleAttr::Range:
+      return std::nullopt;
+    default:
+      llvm_unreachable("Unexpected bundle attribute in PredicateAssumeBundle");
+    }
   }
 
   case PT_ConditionAssume:
@@ -846,7 +863,10 @@ public:
       } else if (const auto *PA = dyn_cast<PredicateAssume>(PI)) {
         OS << "; assume predicate info {";
         if (auto *PBA = dyn_cast<PredicateBundleAssume>(PA)) {
-          OS << " Attribute: " << Attribute::getNameFromAttrKind(PBA->AttrKind);
+          OS << " Attribute: " << getNameFromBundleAttr(PBA->AttrKind);
+          if (PBA->AttrKind == BundleAttr::Range) {
+            OS << ", Range: " << getAssumeRangeInfo(PBA->OBU).Range;
+          }
         } else {
           assert(isa<PredicateConditionAssume>(PA));
           OS << " Comparison:" << *PA->Condition;

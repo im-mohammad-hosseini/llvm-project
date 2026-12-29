@@ -21,10 +21,8 @@
 using namespace mlir;
 using namespace mlir::gpu;
 
-namespace mlir {
 #define GEN_PASS_DEF_GPUMODULETOBINARYPASS
 #include "mlir/Dialect/GPU/Transforms/Passes.h.inc"
-} // namespace mlir
 
 namespace {
 class GpuModuleToBinaryPass
@@ -44,8 +42,13 @@ void GpuModuleToBinaryPass::runOnOperation() {
           .Cases({"binary", "bin"}, CompilationTarget::Binary)
           .Cases({"fatbinary", "fatbin"}, CompilationTarget::Fatbin)
           .Default(std::nullopt);
-  if (!targetFormat)
-    getOperation()->emitError() << "Invalid format specified.";
+  if (!targetFormat) {
+    getOperation()->emitError()
+        << "Invalid format specified: '" << compilationTarget
+        << "' (expected one of: offloading, llvm, assembly, isa, binary, bin, "
+           "fatbinary, fatbin)";
+    return signalPassFailure();
+  }
 
   // Lazy symbol table builder callback.
   std::optional<SymbolTable> parentTable;
